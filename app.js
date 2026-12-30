@@ -43,7 +43,13 @@ function load() {
 }
 let S = load();
 // local = true: chỉ lưu trên máy, không kích hoạt đồng bộ
-function save(local) { localStorage.setItem(KEY, JSON.stringify(S)); if (!local) queueSync(); }
+function save(local) {
+  localStorage.setItem(KEY, JSON.stringify(S));
+  if (!local) {
+    if (typeof GD !== 'undefined' && GD.fileId) { GD.dirty = true; saveGD(); }
+    queueSync();
+  }
+}
 
 /* ================== GIAO DIỆN SÁNG / TỐI ================== */
 const darkMQ = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
@@ -72,12 +78,473 @@ if (darkMQ?.addEventListener) {
   darkMQ.addEventListener('change', () => { if ((S.settings?.theme || 'auto') === 'auto') applyTheme(); });
 }
 
-/* ================== ĐỒNG BỘ GOOGLE DRIVE (qua Google Apps Script) ================== */
-const SYNC_KEY = 'flashen.sync';
+/* ================== LƯU & ĐỒNG BỘ GOOGLE DRIVE TRỰC TIẾP (OAUTH + GOOGLE PICKER) ================== */
+// Khi gắn cố định clientId (và apiKey) tại đây rồi đẩy lên GitHub Pages, mọi người dùng chỉ cần bấm "Lưu tiến độ" -> chọn file trên Google Drive!
+const GDRIVE_APP_DEFAULT = {
+  clientId: '',
+  apiKey: '',
+};
+const GDRIVE_CFG_KEY = 'flashen.gdcfg';
+const GDRIVE_STATE_KEY = 'flashen.gdrive';
+const SYNC_KEY = 'flashen.sync'; // tương thích ngược với Apps Script nếu đã dùng
+
+function getGDriveCfg() {
+  let local = {};
+  try { local = JSON.parse(localStorage.getItem(GDRIVE_CFG_KEY)) || {}; } catch (e) {}
+  return {
+    clientId: (local.clientId || GDRIVE_APP_DEFAULT.clientId || '').trim(),
+    apiKey: (local.apiKey || GDRIVE_APP_DEFAULT.apiKey || '').trim(),
+  };
+}
+let GD = (() => { try { return JSON.parse(localStorage.getItem(GDRIVE_STATE_KEY)) || {}; } catch (e) { return {}; } })();
+const saveGD = () => localStorage.setItem(GDRIVE_STATE_KEY, JSON.stringify(GD));
+const hasValidGDToken = () => !!(GD.token && GD.expiresAt && Date.now() < GD.expiresAt - 30000);
+
 let SY = (() => { try { return JSON.parse(localStorage.getItem(SYNC_KEY)) || {}; } catch (e) { return {}; } })();
 const saveSY = () => localStorage.setItem(SYNC_KEY, JSON.stringify(SY));
 let syncState = 'off', syncErr = '', syncTimer = null, syncBusy = false, syncAgain = false;
 
+function hasAnySync() { return !!(GD.fileId || SY.url); }
+
+/* --- Tải thư viện Google Identity & Google Picker khi cần --- */
+const scriptPromises = {};
+function loadExternalScript(src) {
+  if (scriptPromises[src]) return scriptPromises[src];
+  scriptPromises[src] = new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = src; s.async = true;
+    s.onload = resolve;
+    s.onerror = () => { delete scriptPromises[src]; reject(new Error('Không tải được thư viện Google (kiểm tra kết nối mạng)')); };
+    document.head.appendChild(s);
+  });
+  return scriptPromises[src];
+}
+async function ensureGsiLoaded() {
+  if (window.google?.accounts?.oauth2) return;
+  await loadExternalScript('https://accounts.google.com/gsi/client');
+}
+async function ensurePickerLoaded() {
+  if (window.google?.picker) return;
+  await loadExternalScript('https://apis.google.com/js/api.js');
+  await new Promise((resolve, reject) => {
+    window.gapi.load('picker', { callback: resolve, onerror: () => reject(new Error('Không tải được Google Picker')) });
+  });
+}
+
+/* --- Xác thực tài khoản Google --- */
+async function gdriveRequestToken(interactive = true) {
+  const cfg = getGDriveCfg();
+  if (!cfg.clientId) throw new Error('Chưa cấu hình Google Client ID');
+  await ensureGsiLoaded();
+  return new Promise((resolve, reject) => {
+    const client = window.google.accounts.oauth2.initTokenClient({
+      client_id: cfg.clientId,
+      scope: 'https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/userinfo.email',
+      hint: GD.email || '',
+      callback: async (resp) => {
+        if (resp.error) { reject(new Error(resp.error_description || resp.error)); return; }
+        GD.token = resp.access_token;
+        GD.expiresAt = Date.now() + ((+resp.expires_in || 3599) * 1000);
+        try {
+          const u = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+            headers: { Authorization: 'Bearer ' + GD.token },
+          }).then((r) => (r.ok ? r.json() : null));
+          if (u?.email) GD.email = u.email;
+        } catch (e) {}
+        saveGD();
+        resolve(GD.token);
+      },
+      error_callback: (err) => reject(new Error(err?.message || 'Đã đóng cửa sổ đăng nhập Google')),
+    });
+    client.requestAccessToken({ prompt: interactive && !GD.email ? 'select_account' : '' });
+  });
+}
+
+/* --- Gọi Google Drive REST API v3 --- */
+async function gdFetch(url, opts = {}) {
+  if (!hasValidGDToken()) {
+    setSync('expired');
+    throw new Error('Phiên Google Drive đã hết hạn – hãy bấm "Kết nối lại Drive"');
+  }
+  const r = await fetch(url, {
+    ...opts,
+    headers: { Authorization: 'Bearer ' + GD.token, ...(opts.headers || {}) },
+  });
+  if (r.status === 401 || r.status === 403) {
+    GD.expiresAt = 0; saveGD(); setSync('expired');
+    throw new Error('Phiên đăng nhập hết hạn – hãy bấm "Kết nối lại Drive"');
+  }
+  if (r.status === 404) {
+    throw new Error('Không tìm thấy file trên Google Drive (có thể file đã bị xóa)');
+  }
+  if (!r.ok) {
+    let msg = `Lỗi Google Drive (${r.status})`;
+    try { const j = await r.json(); if (j.error?.message) msg = j.error.message; } catch (e) {}
+    throw new Error(msg);
+  }
+  return r;
+}
+
+async function gdriveReadFile(fileId) {
+  const r = await gdFetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`);
+  const txt = await r.text();
+  if (!txt || !txt.trim()) return null;
+  try { return JSON.parse(txt); } catch (e) { return null; }
+}
+
+async function gdriveWriteFile(fileId, dataObj, isUnload = false) {
+  const body = JSON.stringify(dataObj);
+  await gdFetch(`https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(fileId)}?uploadType=media`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json; charset=UTF-8' },
+    body,
+    ...(isUnload && body.length < 60000 ? { keepalive: true } : {}),
+  });
+}
+
+async function gdriveEnsureFolder(folderName = 'FlashEN') {
+  const q = encodeURIComponent(`mimeType='application/vnd.google-apps.folder' and name='${folderName}' and trashed=false`);
+  const r = await gdFetch(`https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name)&pageSize=1`);
+  const j = await r.json();
+  if (j.files?.length) return j.files[0].id;
+  const cr = await gdFetch('https://www.googleapis.com/drive/v3/files?fields=id', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json; charset=UTF-8' },
+    body: JSON.stringify({ name: folderName, mimeType: 'application/vnd.google-apps.folder' }),
+  });
+  return (await cr.json()).id;
+}
+
+async function gdriveCreateFile(name, parentId, dataObj) {
+  const cleanName = (name || 'flashen-progress.json').trim().replace(/(\.json)?$/i, '.json');
+  const meta = { name: cleanName, mimeType: 'application/json' };
+  if (parentId) meta.parents = [parentId];
+  const boundary = '-------flashen' + Date.now();
+  const body =
+    `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n` +
+    JSON.stringify(meta) +
+    `\r\n--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n` +
+    JSON.stringify(dataObj) +
+    `\r\n--${boundary}--`;
+  const r = await gdFetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,webViewLink', {
+    method: 'POST',
+    headers: { 'Content-Type': 'multipart/related; boundary=' + boundary },
+    body,
+  });
+  return r.json();
+}
+
+async function gdriveListOwnFiles() {
+  const q = encodeURIComponent(`mimeType='application/json' and trashed=false`);
+  const r = await gdFetch(`https://www.googleapis.com/drive/v3/files?q=${q}&orderBy=modifiedTime desc&fields=files(id,name,modifiedTime,webViewLink)&pageSize=20`);
+  const j = await r.json();
+  return j.files || [];
+}
+
+/* --- Chuyển sang Google Drive để chọn file (Google Picker hoặc trình chọn Drive tích hợp) --- */
+async function pickDriveFile() {
+  const cfg = getGDriveCfg();
+  if (!hasValidGDToken()) {
+    try { await gdriveRequestToken(true); }
+    catch (e) { toast('⚠ ' + e.message); return; }
+  }
+  if (cfg.apiKey) {
+    try {
+      await ensurePickerLoaded();
+      closeModal();
+      const P = window.google.picker;
+      const appId = cfg.clientId.split('-')[0] || '';
+      const docsView = new P.DocsView(P.ViewId.DOCS)
+        .setIncludeFolders(true)
+        .setMimeTypes('application/json,text/plain')
+        .setLabel('Chọn file tiến độ có sẵn (.json)');
+      const folderView = new P.DocsView(P.ViewId.FOLDERS)
+        .setIncludeFolders(true)
+        .setSelectFolderEnabled(true)
+        .setMimeTypes('application/vnd.google-apps.folder')
+        .setLabel('Chọn thư mục để tạo file mới');
+      const builder = new P.PickerBuilder()
+        .setTitle('Chọn file lưu tiến độ trên Google Drive (hoặc chọn thư mục để tạo mới)')
+        .setOAuthToken(GD.token)
+        .setDeveloperKey(cfg.apiKey)
+        .setOrigin(window.location.protocol + '//' + window.location.host)
+        .addView(docsView)
+        .addView(folderView)
+        .setCallback(async (data) => {
+          if (data[P.Response.ACTION] === P.Action.PICKED) {
+            const doc = data[P.Response.DOCUMENTS][0];
+            if (doc.mimeType === 'application/vnd.google-apps.folder') {
+              await createAndBindInFolder(doc.id, doc.name);
+            } else {
+              await bindExistingDriveFile(doc.id, doc.name, doc.url || '');
+            }
+          } else if (data[P.Response.ACTION] === P.Action.CANCEL && !GD.fileId) {
+            openAfterPickerCancelModal();
+          }
+        });
+      if (/^\d+$/.test(appId)) builder.setAppId(appId);
+      builder.build().setVisible(true);
+      return;
+    } catch (e) {
+      // Nếu API key chưa bật Picker API, tự động chuyển sang trình chọn file Google Drive tích hợp
+    }
+  }
+  await openBuiltInDriveChooser();
+}
+
+function openAfterPickerCancelModal() {
+  openModal(`
+    <h2>💾 Tạo file lưu mới trên Google Drive?</h2>
+    <p class="muted small">Nếu trên Google Drive của anh chưa có sẵn file tiến độ, bấm nút bên dưới để hệ thống tự tạo file <code>flashen-progress.json</code> trong thư mục <b>FlashEN</b> trên Google Drive và tự động lưu từ nay về sau.</p>
+    <div class="form-actions">
+      <button type="button" class="btn btn-ghost" onclick="closeModal()">Để sau</button>
+      <button type="button" class="btn btn-ghost" onclick="pickDriveFile()">📂 Mở lại Google Drive</button>
+      <button type="button" class="btn btn-primary" onclick="autoCreateDefaultDriveFile()">➕ Tạo file mới & Tự động lưu</button>
+    </div>`);
+}
+
+async function openBuiltInDriveChooser() {
+  openModal(`<h2>☁️ Đang mở danh sách file trên Google Drive...</h2><p class="muted small">Tài khoản: <b>${esc(GD.email || 'Google Drive')}</b></p>`);
+  let files = [];
+  try { files = await gdriveListOwnFiles(); } catch (e) {}
+  const listHtml = files.length
+    ? `<div class="small" style="font-weight:700;margin-top:6px">Chọn file tiến độ có sẵn trên Google Drive:</div>
+       <div class="drive-file-list">${files.map((f) => {
+         const dt = f.modifiedTime ? new Date(f.modifiedTime).toLocaleString('vi-VN') : '';
+         return `<button type="button" class="drive-file-item" data-fid="${esc(f.id)}" data-fname="${esc(f.name)}" data-furl="${esc(f.webViewLink || '')}">
+           <div><b>📄 ${esc(f.name)}</b><div class="muted small">Cập nhật: ${esc(dt)}</div></div>
+           <span class="pill ok">Chọn</span>
+         </button>`;
+       }).join('')}</div>
+       <div class="or">— hoặc tạo file lưu mới trên Google Drive —</div>`
+    : `<p class="muted small">Chưa có file tiến độ nào của FlashEN trên Google Drive này. Hãy đặt tên file dưới đây để tạo trên thư mục <b>FlashEN</b> trong Google Drive của anh:</p>`;
+
+  openModal(`
+    <h2>☁️ Chọn file lưu trên Google Drive</h2>
+    <p class="muted small">Tài khoản: <b>${esc(GD.email || 'Đã đăng nhập')}</b> · <a class="link" href="https://drive.google.com" target="_blank" rel="noopener">Mở xem Google Drive ↗</a></p>
+    ${listHtml}
+    <form id="newDriveFileForm" class="form">
+      <label>Tên file lưu trên Google Drive (thư mục FlashEN)
+        <input name="fname" value="flashen-progress.json" required>
+      </label>
+      <div class="form-actions">
+        <button type="button" class="btn btn-ghost" onclick="closeModal()">Hủy</button>
+        <button type="submit" class="btn btn-primary">➕ Tạo file này & Tự động lưu</button>
+      </div>
+    </form>`);
+  document.querySelectorAll('[data-fid]').forEach((b) => {
+    b.onclick = () => bindExistingDriveFile(b.dataset.fid, b.dataset.fname, b.dataset.furl);
+  });
+  $('#newDriveFileForm').onsubmit = async (e) => {
+    e.preventDefault();
+    const btn = e.target.querySelector('button[type=submit]');
+    btn.disabled = true; btn.textContent = 'Đang tạo trên Google Drive...';
+    await autoCreateDefaultDriveFile(e.target.fname.value);
+  };
+}
+
+async function createAndBindInFolder(folderId, folderName) {
+  try {
+    setSync('syncing'); toast(`Đang tạo file lưu trong thư mục "${folderName}"...`);
+    const f = await gdriveCreateFile('flashen-progress.json', folderId, syncData());
+    Object.assign(GD, { fileId: f.id, fileName: f.name, webViewLink: f.webViewLink || '', lastSync: Date.now(), dirty: false });
+    saveGD(); setSync('ok');
+    toast(`✓ Đã tạo "${f.name}" trên Google Drive! Hệ thống sẽ tự động lưu.`);
+    route();
+  } catch (e) { syncErr = e.message; setSync('error'); alert('Không tạo được file: ' + e.message); }
+}
+
+async function autoCreateDefaultDriveFile(customName = 'flashen-progress.json') {
+  try {
+    setSync('syncing');
+    const folderId = await gdriveEnsureFolder('FlashEN');
+    const f = await gdriveCreateFile(customName, folderId, syncData());
+    Object.assign(GD, { fileId: f.id, fileName: f.name, webViewLink: f.webViewLink || '', lastSync: Date.now(), dirty: false });
+    saveGD(); closeModal(); setSync('ok');
+    toast(`✓ Đã lưu vào Google Drive (FlashEN/${f.name})! Từ giờ hệ thống tự động lưu.`);
+    route();
+  } catch (e) { syncErr = e.message; setSync('error'); alert('Lỗi tạo file trên Google Drive: ' + e.message); }
+}
+
+async function bindExistingDriveFile(fileId, fileName, webViewLink = '') {
+  try {
+    closeModal(); setSync('syncing'); toast(`Đang kết nối file "${fileName}"...`);
+    const remote = await gdriveReadFile(fileId);
+    Object.assign(GD, { fileId, fileName, webViewLink });
+    saveGD();
+
+    if (remote && Array.isArray(remote.cards)) {
+      const localUntouched = !S.cards.some((c) => c.last) && !Object.values(S.log).some((x) => x?.ci || x?.rev);
+      if (localUntouched) {
+        S = { log: {}, deleted: {}, ...remote, settings: { ...defaultSettings(), ...(remote.settings || {}) }, lastBackup: S.lastBackup };
+        save(true); applyTheme();
+        await gdriveWriteFile(fileId, syncData());
+        GD.lastSync = Date.now(); GD.dirty = false; saveGD(); setSync('ok');
+        toast(`✓ Đã tải tiến độ từ "${fileName}" & bật tự động lưu!`);
+        route();
+        return;
+      }
+      openModal(`
+        <h2>🔄 Đồng bộ với file "${esc(fileName)}"</h2>
+        <p class="muted small">File trên Google Drive đã có <b>${remote.decks?.length || 0}</b> bộ thẻ (<b>${remote.cards.length}</b> thẻ). Anh muốn xử lý dữ liệu như thế nào?</p>
+        <div class="form">
+          <button type="button" class="btn btn-primary" id="mergeChoice">🔀 Gộp chung tiến độ máy này & Google Drive (Khuyên dùng)</button>
+          <button type="button" class="btn btn-ghost" id="remoteChoice">☁️ Dùng toàn bộ dữ liệu từ file trên Google Drive</button>
+          <button type="button" class="btn btn-ghost" id="localChoice">💻 Ghi đè dữ liệu trên máy này lên file Google Drive</button>
+        </div>`);
+      const finishChoice = async (newData) => {
+        closeModal(); setSync('syncing');
+        S = { ...S, ...newData }; save(true); applyTheme();
+        await gdriveWriteFile(fileId, syncData());
+        GD.lastSync = Date.now(); GD.dirty = false; saveGD(); setSync('ok');
+        toast('✓ Đã đồng bộ & bật tự động lưu Google Drive!');
+        route();
+      };
+      $('#mergeChoice').onclick = () => finishChoice(merge(syncData(), remote));
+      $('#remoteChoice').onclick = () => finishChoice({ log: {}, deleted: {}, ...remote, settings: { ...defaultSettings(), ...(remote.settings || {}) } });
+      $('#localChoice').onclick = () => finishChoice(syncData());
+      return;
+    }
+
+    // File rỗng hoặc mới tinh -> lưu dữ liệu hiện tại vào luôn
+    await gdriveWriteFile(fileId, syncData());
+    GD.lastSync = Date.now(); GD.dirty = false; saveGD(); setSync('ok');
+    toast(`✓ Đã lưu vào "${fileName}"! Từ giờ hệ thống sẽ tự động lưu.`);
+    route();
+  } catch (e) {
+    syncErr = e.message; setSync('error');
+    alert('Không đọc/ghi được file đã chọn: ' + e.message);
+  }
+}
+
+/* --- Khi người dùng bấm nút "💾 Lưu tiến độ" trên thanh menu --- */
+async function onSaveProgressClick() {
+  if (location.protocol === 'file:') {
+    openModal(`
+      <h2>🌐 Mở bản Online để kết nối Google Drive</h2>
+      <p class="muted small">Vì lý do bảo mật của Google, tính năng đăng nhập & chọn file trực tiếp trên Google Drive chỉ hoạt động trên đường link web Online (<code>https://</code>), không chạy khi mở từ ổ cứng (<code>file://</code>).</p>
+      <div class="drive-info-box small">
+        <b>Link web Online của anh:</b><br>
+        <a class="link" href="https://rocky22-claude.github.io/flashen/" target="_blank" rel="noopener">https://rocky22-claude.github.io/flashen/</a>
+      </div>
+      <div class="form-actions">
+        <button type="button" class="btn btn-ghost" onclick="exportAll()">⇩ Tải file sao lưu về máy</button>
+        <a class="btn btn-primary" href="https://rocky22-claude.github.io/flashen/" target="_blank" rel="noopener">🌐 Mở bản Online ngay</a>
+      </div>`);
+    return;
+  }
+
+  const cfg = getGDriveCfg();
+  if (!cfg.clientId && !SY.url) {
+    openGDriveAppSetupModal();
+    return;
+  }
+
+  // Đã chọn file trên Google Drive trước đó
+  if (GD.fileId) {
+    if (!hasValidGDToken()) {
+      await gdriveReconnect();
+      return;
+    }
+    sync();
+    openDriveStatusModal();
+    return;
+  }
+
+  // Nếu đang dùng Apps Script cũ và chưa có Client ID
+  if (SY.url && !cfg.clientId) {
+    location.hash = '#/settings';
+    return;
+  }
+
+  // Lần đầu bấm "Lưu tiến độ" -> chuyển sang đăng nhập Google & chọn file trên Google Drive
+  try {
+    toast('Đang mở đăng nhập Google Drive...');
+    await gdriveRequestToken(true);
+    await pickDriveFile();
+  } catch (e) {
+    toast('⚠ ' + e.message);
+  }
+}
+
+async function gdriveReconnect() {
+  try {
+    setSync('syncing'); toast('Đang kết nối lại Google Drive...');
+    await gdriveRequestToken(false);
+    await sync();
+    if (syncState === 'ok') toast('✓ Đã kết nối lại & tự động lưu Google Drive!');
+  } catch (e) {
+    setSync('expired');
+    toast('⚠ ' + e.message);
+  }
+  if (!SES && $('#modal').classList.contains('hidden')) route();
+}
+
+function openDriveStatusModal() {
+  const driveUrl = GD.webViewLink || (GD.fileId ? `https://drive.google.com/file/d/${GD.fileId}/view` : 'https://drive.google.com');
+  openModal(`
+    <h2>☁️ Tự động lưu Google Drive <span class="pill ok">Đang bật</span></h2>
+    <div class="drive-info-box">
+      <div class="drive-info-row"><span class="muted">Tài khoản:</span><b>${esc(GD.email || 'Google Drive')}</b></div>
+      <div class="drive-info-row"><span class="muted">File đang lưu:</span><b>📄 ${esc(GD.fileName || 'flashen-progress.json')}</b></div>
+      <div class="drive-info-row"><span class="muted">Trạng thái:</span><b id="modalSyncText">${esc(syncLabel())}</b></div>
+    </div>
+    <p class="muted small">Mỗi khi anh ôn thẻ, thêm từ mới hoặc điểm danh ngày mới, hệ thống tự động lưu ngầm vào file trên mà anh không cần bấm lại.</p>
+    <div class="row-gap" style="margin-top:14px">
+      <button type="button" class="btn btn-primary" onclick="sync();toast('Đang lưu lên Google Drive...')">🔄 Lưu ngay</button>
+      <a class="btn btn-ghost" href="${esc(driveUrl)}" target="_blank" rel="noopener">↗ Xem trên Drive</a>
+      <button type="button" class="btn btn-ghost" onclick="pickDriveFile()">📂 Đổi file khác</button>
+      <button type="button" class="btn btn-danger" onclick="disconnectGDrive()">Ngắt kết nối</button>
+    </div>`);
+}
+
+function disconnectGDrive() {
+  if (!confirm('Ngắt tự động lưu Google Drive trên trình duyệt này? (File trên Google Drive và dữ liệu trên máy vẫn giữ nguyên)')) return;
+  GD = {}; saveGD(); closeModal(); setSync(SY.url ? 'ok' : 'off'); route();
+}
+
+function openGDriveAppSetupModal() {
+  const cfg = getGDriveCfg();
+  const origin = location.origin;
+  openModal(`
+    <h2>🔑 Gắn mã Google Drive cho trang web (1 lần duy nhất)</h2>
+    <p class="muted small">Để nút <b>"💾 Lưu tiến độ"</b> mở được cửa sổ đăng nhập Google & chọn file trên Google Drive chính thức, Google yêu cầu chủ trang web tạo 1 mã <b>OAuth Client ID</b> miễn phí cho tên miền <code>${esc(origin)}</code>:</p>
+    <details class="guide-box" open>
+      <summary>📖 4 bước lấy mã miễn phí (2 phút)</summary>
+      <ol class="guide small">
+        <li>Mở <a class="link" href="https://console.cloud.google.com/projectcreate" target="_blank" rel="noopener">Google Cloud Console</a> → tạo Project mới (vd: <code>FlashEN</code>).</li>
+        <li>Vào <a class="link" href="https://console.cloud.google.com/apis/library" target="_blank" rel="noopener">APIs & Services → Library</a> → tìm và bấm <b>Enable</b> cho <b>Google Drive API</b> và <b>Google Picker API</b>.</li>
+        <li>Vào <a class="link" href="https://console.cloud.google.com/apis/credentials/consent" target="_blank" rel="noopener">OAuth consent screen</a> → chọn <b>External</b> → điền tên App <code>FlashEN</code> & email → Save → bấm <b>Publish App</b> (để bạn bè ai cũng đăng nhập được).</li>
+        <li>Vào <a class="link" href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noopener">Credentials</a> → <b>+ Create Credentials</b>:
+          <br>• Chọn <b>OAuth client ID</b> → loại <b>Web application</b> → mục <b>Authorized JavaScript origins</b> dán đúng: <code>${esc(origin)}</code> → Create → copy <b>Client ID</b>.
+          <br>• (Tùy chọn để mở cửa sổ duyệt thư mục Drive) Bấm <b>+ Create Credentials → API key</b> → copy <b>API Key</b>.
+        </li>
+      </ol>
+    </details>
+    <form id="gdCfgForm" class="form">
+      <label>Google OAuth Client ID *
+        <input name="clientId" required placeholder="1234567890-xxxx.apps.googleusercontent.com" value="${esc(cfg.clientId)}" autocomplete="off">
+      </label>
+      <label>Google Picker API Key (không bắt buộc – có thì mở giao diện duyệt toàn bộ Google Drive)
+        <input name="apiKey" placeholder="AIzaSy..." value="${esc(cfg.apiKey)}" autocomplete="off">
+      </label>
+      <p class="muted small">💡 Mẹo: Sau khi tạo xong, anh gửi mã Client ID này cho trợ lý AI để gắn cứng vào trang web — từ đó bạn bè mở link lên chỉ việc bấm <b>Lưu tiến độ</b> là chọn file trên Drive ngay!</p>
+      <div class="form-actions">
+        <button type="button" class="btn btn-ghost" onclick="closeModal()">Đóng</button>
+        <button type="submit" class="btn btn-primary">Lưu & Mở Google Drive ngay</button>
+      </div>
+    </form>`);
+  $('#gdCfgForm').onsubmit = async (e) => {
+    e.preventDefault();
+    const f = Object.fromEntries(new FormData(e.target));
+    localStorage.setItem(GDRIVE_CFG_KEY, JSON.stringify({ clientId: f.clientId.trim(), apiKey: f.apiKey.trim() }));
+    closeModal();
+    if (location.hash === '#/settings') route();
+    await onSaveProgressClick();
+  };
+}
+
+/* --- Logic gộp & tự động đồng bộ nền --- */
 async function api(action, data, cfg = SY) {
   let r;
   try {
@@ -115,35 +582,66 @@ function merge(L, R) {
     settingsU: Math.max(L.settingsU || 0, R.settingsU || 0) };
 }
 function queueSync() {
-  if (!SY.url) return;
+  if (!hasAnySync()) return;
+  if (GD.fileId && !hasValidGDToken()) { setSync('expired'); return; }
   clearTimeout(syncTimer);
-  syncTimer = setTimeout(() => { syncTimer = null; sync(); }, 3000);
+  syncTimer = setTimeout(() => { syncTimer = null; sync(); }, 2500);
 }
 async function sync(opts = {}) {
-  if (!SY.url) return;
+  if (!hasAnySync()) return;
+  if (GD.fileId && !hasValidGDToken()) { setSync('expired'); return; }
   if (syncBusy) { syncAgain = true; return; }
   syncBusy = true; setSync('syncing');
   try {
     let data = syncData();
-    if (!opts.forcePush) {
-      const r = await api('pull');
-      if (r.data && Array.isArray(r.data.cards)) {
-        const before = JSON.stringify(syncData());
-        data = merge(syncData(), r.data);
-        if (JSON.stringify(data) !== before) {
-          S = { ...S, ...data }; save(true); applyTheme();
-          if (!SES && $('#modal').classList.contains('hidden')) route();
+    if (GD.fileId) {
+      if (!opts.forcePush) {
+        const remote = await gdriveReadFile(GD.fileId);
+        if (remote && Array.isArray(remote.cards)) {
+          const before = JSON.stringify(syncData());
+          data = merge(syncData(), remote);
+          if (JSON.stringify(data) !== before) {
+            S = { ...S, ...data }; save(true); applyTheme();
+            if (!SES && $('#modal').classList.contains('hidden')) route();
+          }
         }
       }
+      await gdriveWriteFile(GD.fileId, data, !!opts.isUnload);
+      GD.lastSync = Date.now(); GD.dirty = false; saveGD(); setSync('ok');
+    } else if (SY.url) {
+      if (!opts.forcePush) {
+        const r = await api('pull');
+        if (r.data && Array.isArray(r.data.cards)) {
+          const before = JSON.stringify(syncData());
+          data = merge(syncData(), r.data);
+          if (JSON.stringify(data) !== before) {
+            S = { ...S, ...data }; save(true); applyTheme();
+            if (!SES && $('#modal').classList.contains('hidden')) route();
+          }
+        }
+      }
+      await api('push', data);
+      SY.lastSync = Date.now(); saveSY(); setSync('ok');
     }
-    await api('push', data);
-    SY.lastSync = Date.now(); saveSY(); setSync('ok');
-  } catch (e) { syncErr = e.message; setSync('error'); }
+  } catch (e) {
+    syncErr = e.message;
+    if (syncState !== 'expired') setSync('error');
+  }
   syncBusy = false;
   if (syncAgain) { syncAgain = false; sync(); }
 }
 function syncLabel() {
-  if (!SY.url) return 'Chưa kết nối';
+  if (GD.fileId) {
+    if (syncState === 'syncing') return `⟳ Đang lưu vào "${GD.fileName || 'Google Drive'}"...`;
+    if (syncState === 'expired') return `Phiên Google tạm hết hạn${GD.dirty ? ' (có thay đổi chờ lưu)' : ''} – bấm để tiếp tục tự động lưu`;
+    if (syncState === 'error') return '⚠ Lỗi: ' + syncErr;
+    if (GD.lastSync) {
+      const d = new Date(GD.lastSync);
+      return `✓ Tự động lưu vào "${GD.fileName}" lúc ${d.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })} (${d.toLocaleDateString('vi-VN')})`;
+    }
+    return `Đã gắn file "${GD.fileName}"`;
+  }
+  if (!SY.url) return 'Chưa chọn file trên Google Drive';
   if (syncState === 'syncing') return '⟳ Đang đồng bộ...';
   if (syncState === 'error') return '⚠ Lỗi: ' + syncErr;
   if (SY.lastSync) { const d = new Date(SY.lastSync); return `✓ Đã lưu lên Google Drive lúc ${d.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })} ${d.toLocaleDateString('vi-VN')}`; }
@@ -151,14 +649,25 @@ function syncLabel() {
 }
 function setSync(st) {
   syncState = st;
-  const el = $('#syncInd');
-  if (el) {
-    el.style.display = SY.url ? '' : 'none';
-    el.className = 'sync-ind ' + st;
-    el.textContent = { off: '☁️', syncing: '☁️ ⟳', ok: '☁️ ✓', error: '☁️ ⚠' }[st];
-    el.title = syncLabel();
+  const btn = $('#saveDriveBtn');
+  if (btn) {
+    btn.className = 'save-drive-btn ' + (hasAnySync() ? st : 'off');
+    if (!hasAnySync()) btn.innerHTML = '💾 <span>Lưu tiến độ</span>';
+    else if (st === 'syncing') btn.innerHTML = '☁️ <span>Đang lưu...</span>';
+    else if (st === 'expired') btn.innerHTML = '☁️ <span>Kết nối lại Drive</span>';
+    else if (st === 'error') btn.innerHTML = '☁️ <span>Lỗi lưu ⚠</span>';
+    else btn.innerHTML = '☁️ <span>Đã lưu Drive ✓</span>';
+    btn.title = syncLabel();
   }
   const t = $('#syncText'); if (t) t.textContent = syncLabel();
+  const mt = $('#modalSyncText'); if (mt) mt.textContent = syncLabel();
+}
+function driveReconnectBanner() {
+  if (!GD.fileId || hasValidGDToken()) return '';
+  return `<div class="drive-reconnect-bar">
+    <div class="small">☁️ Đã gắn file Google Drive <b>${esc(GD.fileName || 'flashen-progress.json')}</b>${GD.dirty ? ' · <b>Có tiến độ mới chờ lưu</b>' : ''}. Bấm 1 chạm để bật tự động lưu cho phiên học hôm nay:</div>
+    <button type="button" class="btn btn-primary btn-sm" onclick="gdriveReconnect()">☁️ Tiếp tục tự động lưu</button>
+  </div>`;
 }
 async function connectSync(url, key) {
   const cfg = { url, key };
@@ -569,6 +1078,7 @@ function viewHome() {
   const hour = new Date().getHours();
   const hi = hour < 11 ? 'Chào buổi sáng' : hour < 14 ? 'Chào buổi trưa' : hour < 18 ? 'Chào buổi chiều' : 'Chào buổi tối';
   app.innerHTML = `
+  ${driveReconnectBanner()}
   ${backupBanner()}
   <section class="hero">
     <div class="hero-text">
@@ -579,6 +1089,7 @@ function viewHome() {
       <div class="hero-actions">
         ${todo ? `<a class="btn btn-white btn-lg" href="#/study/all/srs">▶ Bắt đầu ôn tập (${todo})</a>` : ''}
         ${c.total ? `<a class="btn btn-outline-white btn-lg" href="#/study/all/free">🔀 Luyện tự do</a>` : `<a class="btn btn-white btn-lg" href="#/decks">+ Tạo bộ thẻ</a>`}
+        ${!hasAnySync() ? `<button type="button" class="btn btn-outline-white btn-lg" onclick="onSaveProgressClick()">💾 Lưu tiến độ lên Drive</button>` : ''}
       </div>
     </div>
     <div class="streak" onclick="openCheckinModal()" title="Xem lịch điểm danh"><div class="fire">🔥</div><div class="num">${streak()}</div><div>ngày liên tiếp</div></div>
@@ -1054,10 +1565,27 @@ function viewSettings() {
   };
 }
 function syncPanel() {
+  const cfg = getGDriveCfg();
+  if (GD.fileId) {
+    const driveUrl = GD.webViewLink || `https://drive.google.com/file/d/${GD.fileId}/view`;
+    return `<section class="panel sync-panel">
+      <h2>☁️ Tự động lưu Google Drive <span class="pill ${hasValidGDToken() ? 'ok' : 'due'}">${hasValidGDToken() ? 'Đang tự động lưu' : 'Chờ kích hoạt phiên'}</span></h2>
+      <p class="small">Tài khoản: <b>${esc(GD.email || 'Google Drive')}</b> · File: <b>📄 ${esc(GD.fileName || 'flashen-progress.json')}</b></p>
+      <p class="small">Trạng thái: <b id="syncText">${esc(syncLabel())}</b></p>
+      <p class="muted small">Mỗi khi anh học thẻ, thêm từ hoặc điểm danh, hệ thống tự động lưu ngầm vào file đã chọn trên Google Drive.</p>
+      <div class="row-gap">
+        ${hasValidGDToken()
+          ? `<button class="btn btn-primary" onclick="sync()">🔄 Lưu & đồng bộ ngay</button>`
+          : `<button class="btn btn-primary" onclick="gdriveReconnect()">☁️ Tiếp tục tự động lưu</button>`}
+        <a class="btn btn-ghost" href="${esc(driveUrl)}" target="_blank" rel="noopener">↗ Mở file trên Drive</a>
+        <button class="btn btn-ghost" onclick="pickDriveFile()">📂 Chọn file lưu khác</button>
+        <button class="btn btn-danger" onclick="disconnectGDrive()">Ngắt kết nối</button>
+      </div>
+    </section>`;
+  }
   if (SY.url) return `<section class="panel sync-panel">
-    <h2>☁️ Đồng bộ Google Drive <span class="pill ok">Đã bật</span></h2>
+    <h2>☁️ Đồng bộ Google Drive (Apps Script) <span class="pill ok">Đã bật</span></h2>
     <p class="small">Trạng thái: <b id="syncText">${esc(syncLabel())}</b></p>
-    <p class="muted small">Mỗi lần anh học hoặc sửa thẻ, dữ liệu tự lưu vào thư mục <b>FlashEN</b> trên Google Drive (kèm bản sao lưu theo từng ngày, giữ 30 ngày). Mở web trên thiết bị khác sẽ tự lấy tiến độ mới nhất.</p>
     <div class="row-gap">
       <button class="btn btn-primary" onclick="sync()">⟳ Đồng bộ ngay</button>
       <button class="btn btn-ghost" onclick="copyConnectCode()">📱 Mã kết nối cho điện thoại</button>
@@ -1065,27 +1593,28 @@ function syncPanel() {
     </div>
   </section>`;
   return `<section class="panel sync-panel">
-    <h2>☁️ Đồng bộ Google Drive</h2>
-    <p class="muted small">Tự động lưu thẻ và tiến độ học lên Google Drive của anh, dùng chung giữa máy tính và điện thoại. Chỉ cần thiết lập <b>1 lần</b> (khoảng 5 phút).</p>
-    <details class="guide-box" open>
-      <summary>📖 Hướng dẫn thiết lập lần đầu</summary>
+    <h2>☁️ Tự động lưu tiến độ lên Google Drive</h2>
+    <p class="muted small">Bấm <b>"💾 Lưu tiến độ & Chọn file trên Google Drive"</b> để đăng nhập tài khoản Google, chọn file (hoặc thư mục) lưu trong Google Drive của anh — sau đó hệ thống sẽ <b>tự động lưu mọi tiến độ học</b> về sau.</p>
+    <div class="row-gap" style="margin:12px 0">
+      <button type="button" class="btn btn-primary" onclick="onSaveProgressClick()">💾 Lưu tiến độ & Chọn file trên Google Drive</button>
+      <button type="button" class="btn btn-ghost btn-sm" onclick="openGDriveAppSetupModal()">⚙ ${cfg.clientId ? 'Sửa mã Google Client ID' : 'Cấu hình Google Client ID'}</button>
+    </div>
+    <details class="guide-box">
+      <summary>🔧 Tùy chọn nâng cao: Đồng bộ bằng Google Apps Script (không cần Client ID)</summary>
       <ol class="guide">
-        <li>Mở <a class="link" href="https://script.google.com/home/projects/create" target="_blank" rel="noopener">script.google.com</a> (đăng nhập tài khoản Google của anh) – một dự án mới sẽ được tạo.</li>
-        <li>Xóa hết code có sẵn, bấm <button class="btn btn-ghost btn-sm" onclick="copyScript()">📋 Lấy code</button> rồi dán vào.</li>
-        <li>Ở dòng <code>var SECRET = 'DOI-MAT-KHAU-NAY'</code>, đổi <code>DOI-MAT-KHAU-NAY</code> thành mật khẩu riêng (vd: <code>hocTA2027</code>). Bấm 💾 <b>Lưu</b>.</li>
-        <li>Bấm <b>Triển khai (Deploy) → Tùy chọn triển khai mới (New deployment)</b> → bấm ⚙ chọn <b>Ứng dụng web (Web app)</b>.</li>
-        <li>Chọn <b>Thực thi với tư cách: Tôi (Me)</b> và <b>Người có quyền truy cập: Bất kỳ ai (Anyone)</b> → <b>Triển khai</b>.</li>
-        <li>Bấm <b>Cấp quyền truy cập</b> → chọn tài khoản. Nếu thấy "Google chưa xác minh ứng dụng này": bấm <b>Nâng cao → Truy cập ... (không an toàn)</b> → <b>Cho phép</b>. <span class="muted">(Đây là code của chính anh, chỉ ghi vào thư mục FlashEN.)</span></li>
-        <li>Sao chép <b>URL ứng dụng web</b> (đuôi <code>/exec</code>), dán vào ô dưới, nhập mật khẩu ở bước 3 → <b>Kết nối</b>.</li>
+        <li>Mở <a class="link" href="https://script.google.com/home/projects/create" target="_blank" rel="noopener">script.google.com</a>, xóa code có sẵn, bấm <button class="btn btn-ghost btn-sm" onclick="copyScript()">📋 Lấy code</button> rồi dán vào.</li>
+        <li>Đổi <code>DOI-MAT-KHAU-NAY</code> thành mật khẩu riêng → bấm 💾 <b>Lưu</b>.</li>
+        <li>Bấm <b>Triển khai → Tùy chọn triển khai mới → Ứng dụng web</b>, chọn <b>Thực thi: Tôi</b> và <b>Quyền truy cập: Bất kỳ ai</b> → <b>Triển khai</b>.</li>
+        <li>Sao chép URL đuôi <code>/exec</code> dán vào dưới đây:</li>
       </ol>
+      <form id="syncForm" class="form">
+        <label>URL ứng dụng web<input name="url" placeholder="https://script.google.com/macros/s/.../exec" autocomplete="off"></label>
+        <label>Mật khẩu (SECRET)<input name="key" type="password" autocomplete="off"></label>
+        <div class="or">— hoặc dán Mã kết nối từ máy khác —</div>
+        <label>Mã kết nối<input name="code" placeholder="Dán mã kết nối" autocomplete="off"></label>
+        <div class="form-actions"><button class="btn btn-primary" type="submit">☁️ Kết nối Apps Script</button></div>
+      </form>
     </details>
-    <form id="syncForm" class="form">
-      <label>URL ứng dụng web<input name="url" placeholder="https://script.google.com/macros/s/.../exec" autocomplete="off"></label>
-      <label>Mật khẩu (SECRET)<input name="key" type="password" autocomplete="off"></label>
-      <div class="or">— hoặc, trên thiết bị thứ hai —</div>
-      <label>Mã kết nối<input name="code" placeholder="Dán mã kết nối sao chép từ máy đã kết nối" autocomplete="off"></label>
-      <div class="form-actions"><button class="btn btn-primary" type="submit">☁️ Kết nối</button></div>
-    </form>
   </section>`;
 }
 function exportAll() {
@@ -1097,6 +1626,7 @@ function exportAll() {
 const BACKUP_EVERY = 7 * DAY;
 function needBackup() {
   if (!S.cards.some((c) => c.last) && !Object.values(S.log).some((x) => x?.ci)) return false;
+  if (GD.fileId && GD.lastSync && Date.now() - GD.lastSync < BACKUP_EVERY) return false;
   if (SY.url && SY.lastSync && Date.now() - SY.lastSync < BACKUP_EVERY) return false; // đã tự lưu lên Drive
   if (S.snoozeBackup && Date.now() < S.snoozeBackup) return false;
   return !S.lastBackup || Date.now() - S.lastBackup >= BACKUP_EVERY;
@@ -1164,15 +1694,17 @@ function checkNewDay(forceModal) {
 }
 
 applyTheme();
+const initSyncState = GD.fileId ? (hasValidGDToken() ? 'ok' : 'expired') : (SY.url ? 'ok' : 'off');
+setSync(initSyncState);
 route();
-setSync(SY.url ? 'ok' : 'off');
-if (SY.url) sync().finally(() => checkNewDay(false));
+if ((GD.fileId && hasValidGDToken()) || SY.url) sync().finally(() => checkNewDay(false));
 else setTimeout(() => checkNewDay(false), 250);
 
 setInterval(() => { if (dkey() !== activeDayKey) checkNewDay(true); }, 30000);
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && dkey() !== activeDayKey) checkNewDay(true);
-  if (!SY.url) return;
+  if (!hasAnySync()) return;
+  if (GD.fileId && !hasValidGDToken()) { setSync('expired'); return; }
   if (document.visibilityState === 'visible') sync();            // lấy tiến độ mới từ thiết bị khác
-  else if (syncTimer) { clearTimeout(syncTimer); syncTimer = null; sync(); } // lưu ngay trước khi rời trang
+  else if (syncTimer) { clearTimeout(syncTimer); syncTimer = null; sync({ isUnload: true }); } // lưu ngay trước khi rời trang
 });

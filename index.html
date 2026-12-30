@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>FlashEN – Học tiếng Anh mỗi ngày</title>
+  <meta name="description" content="Học từ vựng tiếng Anh bằng flashcard và ôn tập ngắt quãng hằng ngày.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <script>
+    try {
+      const t = JSON.parse(localStorage.getItem('flashen.data.v1'))?.settings?.theme || 'auto';
+      if (t === 'dark' || (t === 'auto' && matchMedia('(prefers-color-scheme: dark)').matches)) {
+        document.documentElement.dataset.theme = 'dark';
+      }
+    } catch (e) {}
+  </script>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <a href="#/" class="logo">🧠 Flash<span>EN</span></a>
+    <nav>
+      <a href="#/" data-nav="home">Tổng quan</a>
+      <a href="#/decks" data-nav="decks">Bộ thẻ</a>
+      <a href="#/settings" data-nav="settings">Cài đặt</a>
+      <a href="#/settings" id="syncInd" class="sync-ind" style="display:none"></a>
+      <button type="button" id="themeToggle" class="theme-btn" onclick="toggleTheme()" title="Đổi giao diện Sáng / Tối">🌙</button>
+    </nav>
+  </header>
+
+  <main id="app"></main>
+
+  <div id="modal" class="modal hidden"><div class="modal-box" id="modalBox"></div></div>
+  <div id="toast" class="toast"></div>
+
+  <script src="data.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

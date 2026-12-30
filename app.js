@@ -28,6 +28,41 @@ const shuffle = (a) => { for (let i = a.length - 1; i > 0; i--) { const j = Math
 const norm = (s) => String(s).toLowerCase().replace(/[’‘]/g, "'").replace(/[.!?,;:]/g, '').replace(/\s+/g, ' ').trim();
 const EMOJIS = ['📘', '☀️', '💬', '🤖', '✈️', '💼', '🍔', '🏠', '🎓', '💡', '❤️', '🌏', '🎬', '⚽', '🩺', '💻'];
 
+/* ================== HỆ THỐNG TÀI KHOẢN, CHỐNG NGƯỜI MÁY & GHI GOOGLE TÀI LIỆU ================== */
+// Sau khi anh tạo Apps Script & Google reCAPTCHA, gắn cứng 2 thông số công khai này vào đây là mọi người mở web đều phải qua cổng Đăng nhập + CAPTCHA!
+const AUTH_SYSTEM_DEFAULT = {
+  apiUrl: '',
+  recaptchaSiteKey: '',
+};
+const AUTH_CFG_KEY = 'flashen.authcfg';
+const AUTH_SESSION_KEY = 'flashen.auth.session';
+
+function getAuthSysCfg() {
+  let local = {};
+  try { local = JSON.parse(localStorage.getItem(AUTH_CFG_KEY)) || {}; } catch (e) {}
+  const lockedUrl = AUTH_SYSTEM_DEFAULT.apiUrl && location.hostname.endsWith('github.io')
+    ? AUTH_SYSTEM_DEFAULT.apiUrl
+    : (local.apiUrl || AUTH_SYSTEM_DEFAULT.apiUrl || '');
+  const lockedKey = AUTH_SYSTEM_DEFAULT.recaptchaSiteKey && location.hostname.endsWith('github.io')
+    ? AUTH_SYSTEM_DEFAULT.recaptchaSiteKey
+    : (local.recaptchaSiteKey || AUTH_SYSTEM_DEFAULT.recaptchaSiteKey || '');
+  return { apiUrl: lockedUrl.trim(), recaptchaSiteKey: lockedKey.trim() };
+}
+
+function loadAuthSession() {
+  try {
+    const raw = sessionStorage.getItem(AUTH_SESSION_KEY) || localStorage.getItem(AUTH_SESSION_KEY);
+    if (!raw) return null;
+    const p = JSON.parse(raw);
+    if (p?.sessionToken && p?.user?.username) return p;
+  } catch (e) {}
+  return null;
+}
+let AUTH = loadAuthSession();
+const currentUserName = () => AUTH?.user?.displayName || AUTH?.user?.username || 'anh';
+const isAdmin = () => AUTH?.user?.role === 'admin';
+const activeDataKey = () => (AUTH?.user?.username ? `${KEY}.u.${AUTH.user.username}` : KEY);
+
 /* ================== DỮ LIỆU ================== */
 function newCard(deckId, f) {
   return {
@@ -113,7 +148,7 @@ function seed() {
 }
 function load() {
   try {
-    const clean = sanitizeData(JSON.parse(localStorage.getItem(KEY)));
+    const clean = sanitizeData(JSON.parse(localStorage.getItem(activeDataKey())));
     if (clean) return clean;
   } catch (e) { /* ignore */ }
   return seed();
@@ -121,7 +156,7 @@ function load() {
 let S = load();
 // local = true: chỉ lưu trên máy, không kích hoạt đồng bộ
 function save(local) {
-  localStorage.setItem(KEY, JSON.stringify(S));
+  localStorage.setItem(activeDataKey(), JSON.stringify(S));
   if (!local) {
     if (typeof GD !== 'undefined' && GD.fileId) { GD.dirty = true; saveGD(); }
     queueSync();
@@ -150,7 +185,10 @@ function setTheme(mode) {
   save();
   if (location.hash === '#/settings') route();
 }
-function toggleTheme() { setTheme(isDarkTheme() ? 'light' : 'dark'); }
+function toggleTheme() {
+  setTheme(isDarkTheme() ? 'light' : 'dark');
+  if (document.body.classList.contains('auth-locked') && getAuthSysCfg().apiUrl) renderAuthForm(curAuthTab);
+}
 if (darkMQ?.addEventListener) {
   darkMQ.addEventListener('change', () => { if ((S.settings?.theme || 'auto') === 'auto') applyTheme(); });
 }
@@ -210,17 +248,18 @@ const DriveVault = (() => {
   };
 })();
 
-let GD = (() => {
+const activeGDriveKey = () => (AUTH?.user?.username ? `${GDRIVE_STATE_KEY}.u.${AUTH.user.username}` : GDRIVE_STATE_KEY);
+function loadGD() {
   try {
-    const raw = JSON.parse(localStorage.getItem(GDRIVE_STATE_KEY)) || {};
-    // Xóa bỏ hoàn toàn token cũ nếu từng lưu trên đĩa trước đây
+    const raw = JSON.parse(localStorage.getItem(activeGDriveKey())) || {};
     delete raw.token; delete raw.expiresAt;
     return raw;
   } catch (e) { return {}; }
-})();
+}
+let GD = loadGD();
 const saveGD = () => {
   const { token, expiresAt, ...safeMeta } = GD;
-  localStorage.setItem(GDRIVE_STATE_KEY, JSON.stringify(safeMeta));
+  localStorage.setItem(activeGDriveKey(), JSON.stringify(safeMeta));
 };
 const hasValidGDToken = () => DriveVault.isValid();
 
@@ -1159,6 +1198,7 @@ function route() {
     case 'deck': return viewDeck(a);
     case 'study': return startStudy(a, b);
     case 'settings': return viewSettings();
+    case 'admin': return isAdmin() ? viewAdmin() : viewHome();
     case 'connect': {
       try {
         const o = decCode(decodeURIComponent(a || ''));
@@ -1221,7 +1261,7 @@ function viewHome() {
   ${backupBanner()}
   <section class="hero">
     <div class="hero-text">
-      <h1>${hi}, anh 👋</h1>
+      <h1>${hi}, ${esc(currentUserName())} 👋</h1>
       <p>${todo
         ? `Hôm nay có <b>${c.due}</b> thẻ cần ôn và <b>${nl}</b> thẻ mới đang chờ anh.`
         : (c.total ? '🎉 Anh đã hoàn thành bài ôn hôm nay! Quay lại vào ngày mai nhé.' : 'Hãy tạo bộ thẻ đầu tiên để bắt đầu học.')}</p>
@@ -1635,6 +1675,7 @@ function viewSettings() {
   app.innerHTML = `
   <div class="page-head"><div><h1>Cài đặt</h1><p class="muted">Dữ liệu được lưu tự động trong trình duyệt này.</p></div></div>
   <div class="settings">
+    ${accountSettingsPanel()}
     ${syncPanel()}
     <section class="panel">
       <h2>Giao diện & Học tập</h2>
@@ -1822,6 +1863,7 @@ function wipeAll() {
 
 let activeDayKey = dkey();
 function checkNewDay(forceModal) {
+  if (document.body.classList.contains('auth-locked')) return;
   const nowKey = dkey();
   const rolledOver = nowKey !== activeDayKey;
   if (rolledOver) {
@@ -1834,15 +1876,915 @@ function checkNewDay(forceModal) {
   }
 }
 
-applyTheme();
-const initSyncState = GD.fileId ? (hasValidGDToken() ? 'ok' : 'expired') : (SY.url ? 'ok' : 'off');
-setSync(initSyncState);
-route();
-if ((GD.fileId && hasValidGDToken()) || SY.url) sync().finally(() => checkNewDay(false));
-else setTimeout(() => checkNewDay(false), 250);
+/* ================== XỬ LÝ ĐĂNG NHẬP, ĐĂNG KÝ, RECAPTCHA & QUẢN TRỊ GOOGLE TÀI LIỆU ================== */
+// Băm mật khẩu SHA-256 ngay trên trình duyệt trước khi gửi đi (mật khẩu gốc không bao giờ truyền qua mạng)
+function sha256Fallback(ascii) {
+  const K256 = [
+    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+    0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+    0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+    0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+    0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+    0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+  ];
+  const rrot = (n, x) => (x >>> n) | (x << (32 - n));
+  const bytes = unescape(encodeURIComponent(ascii));
+  const l = bytes.length * 8;
+  const words = [];
+  for (let i = 0; i < bytes.length; i++) words[i >> 2] |= bytes.charCodeAt(i) << (24 - (i % 4) * 8);
+  words[l >> 5] |= 0x80 << (24 - (l % 32));
+  words[(((l + 64) >> 9) << 4) + 15] = l;
+  let H = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+  const W = new Array(64);
+  for (let j = 0; j < words.length; j += 16) {
+    let [a,b,c,d,e,f,g,h] = H;
+    for (let i = 0; i < 64; i++) {
+      if (i < 16) W[i] = words[j + i] | 0;
+      else {
+        const g0 = rrot(7, W[i-15]) ^ rrot(18, W[i-15]) ^ (W[i-15] >>> 3);
+        const g1 = rrot(17, W[i-2]) ^ rrot(19, W[i-2]) ^ (W[i-2] >>> 10);
+        W[i] = (W[i-16] + g0 + W[i-7] + g1) | 0;
+      }
+      const t1 = (h + (rrot(6,e)^rrot(11,e)^rrot(25,e)) + ((e&f)^(~e&g)) + K256[i] + W[i]) | 0;
+      const t2 = ((rrot(2,a)^rrot(13,a)^rrot(22,a)) + ((a&b)^(a&c)^(b&c))) | 0;
+      h = g; g = f; f = e; e = (d + t1) | 0; d = c; c = b; b = a; a = (t1 + t2) | 0;
+    }
+    H = H.map((v, idx) => (v + [a,b,c,d,e,f,g,h][idx]) | 0);
+  }
+  return H.map((v) => (v >>> 0).toString(16).padStart(8, '0')).join('');
+}
 
-setInterval(() => { if (dkey() !== activeDayKey) checkNewDay(true); }, 30000);
+async function hashPwClient(username, password) {
+  const input = `flashen.pw.v1:${String(username).trim().toLowerCase()}:${password}`;
+  if (window.crypto?.subtle) {
+    const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(input));
+    return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  }
+  return sha256Fallback(input);
+}
+
+async function authCall(action, payload = {}) {
+  const cfg = getAuthSysCfg();
+  let u;
+  try { u = new URL(cfg.apiUrl); } catch (e) { throw new Error('URL hệ thống tài khoản không hợp lệ'); }
+  if (u.protocol !== 'https:' || (u.hostname !== 'script.google.com' && u.hostname !== 'script.googleusercontent.com')) {
+    throw new Error('Đã chặn kết nối tới máy chủ không phải Google Apps Script');
+  }
+  let r;
+  try {
+    r = await fetch(u.toString(), {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({
+        action,
+        ...payload,
+        ua: navigator.userAgent.slice(0, 140),
+      }),
+    });
+  } catch (e) {
+    throw new Error('Không kết nối được máy chủ xác thực (kiểm tra mạng hoặc URL Apps Script)');
+  }
+  let j;
+  try { j = await r.json(); } catch (e) {
+    throw new Error('Máy chủ trả về dữ liệu không hợp lệ (hãy chắc chắn đã chọn quyền truy cập "Bất kỳ ai" khi triển khai Apps Script)');
+  }
+  if (!j.ok) throw new Error(j.error || 'Xác thực thất bại');
+  return j;
+}
+
+let curAuthTab = 'login';
+let recaptchaWidgetId = null;
+
+async function ensureRecaptchaScript() {
+  if (window.grecaptcha?.render) return;
+  await loadExternalScript('https://www.google.com/recaptcha/api.js?hl=vi&render=explicit');
+  for (let i = 0; i < 40 && !window.grecaptcha?.render; i++) {
+    await new Promise((r) => setTimeout(r, 100));
+  }
+}
+
+async function mountRecaptchaBox() {
+  const cfg = getAuthSysCfg();
+  const box = $('#recaptchaBox');
+  if (!box) return;
+  if (!cfg.recaptchaSiteKey) {
+    box.innerHTML = `<div class="muted small">⚠ Chưa gắn Google reCAPTCHA Site Key.</div>`;
+    return;
+  }
+  try {
+    await ensureRecaptchaScript();
+    box.innerHTML = '';
+    recaptchaWidgetId = window.grecaptcha.render(box, {
+      sitekey: cfg.recaptchaSiteKey,
+      theme: isDarkTheme() ? 'dark' : 'light',
+    });
+  } catch (e) {
+    box.innerHTML = `<div class="muted small">⚠ Không tải được hộp kiểm Google reCAPTCHA (kiểm tra mạng hoặc trình chặn quảng cáo).</div>`;
+  }
+}
+
+function getCaptchaResponse() {
+  if (recaptchaWidgetId === null || !window.grecaptcha?.getResponse) return '';
+  try { return window.grecaptcha.getResponse(recaptchaWidgetId) || ''; } catch (e) { return ''; }
+}
+function resetCaptchaWidget() {
+  if (recaptchaWidgetId !== null && window.grecaptcha?.reset) {
+    try { window.grecaptcha.reset(recaptchaWidgetId); } catch (e) {}
+  }
+}
+
+function renderAuthForm(tab = 'login', msg = '') {
+  curAuthTab = tab;
+  recaptchaWidgetId = null;
+  const isReg = tab === 'register';
+  const cfg = getAuthSysCfg();
+  const canEditCfg = !AUTH_SYSTEM_DEFAULT.apiUrl || !location.hostname.endsWith('github.io');
+  const gate = $('#authGate');
+  gate.classList.remove('hidden');
+  document.body.classList.add('auth-locked');
+
+  gate.innerHTML = `
+    <div class="auth-card">
+      <div class="auth-top">
+        <div class="logo">🧠 Flash<span>EN</span></div>
+        <div class="row-gap">
+          ${canEditCfg ? `<button type="button" class="icon-btn" onclick="renderAuthSetupGate()" title="Cấu hình máy chủ tài khoản">⚙</button>` : ''}
+          <button type="button" class="theme-btn" onclick="toggleTheme()" title="Đổi giao diện Sáng / Tối">${isDarkTheme() ? '☀️' : '🌙'}</button>
+        </div>
+      </div>
+      <h2>${isReg ? 'Tạo tài khoản học mới' : 'Đăng nhập vào FlashEN'}</h2>
+      <p class="muted small">Vui lòng đăng nhập và xác thực người máy để vào trang học tiếng Anh.</p>
+
+      <div class="auth-tabs">
+        <button type="button" class="${!isReg ? 'active' : ''}" onclick="renderAuthForm('login')">Đăng nhập</button>
+        <button type="button" class="${isReg ? 'active' : ''}" onclick="renderAuthForm('register')">Tạo tài khoản</button>
+      </div>
+
+      <div id="authErr" class="auth-err"></div>
+      <div id="authOk" class="auth-ok ${msg ? 'show' : ''}">${esc(msg)}</div>
+
+      <form id="authForm" class="form">
+        <label>Tên tài khoản (hoặc Email) *
+          <input name="username" required minlength="3" maxlength="40" placeholder="vd: minhanh99" autocomplete="username">
+        </label>
+        ${isReg ? `<label>Tên hiển thị của bạn *
+          <input name="displayName" required maxlength="50" placeholder="vd: Minh Anh" autocomplete="name">
+        </label>` : ''}
+        <label>Mật khẩu *
+          <input name="password" type="password" required minlength="6" maxlength="100" placeholder="Ít nhất 6 ký tự" autocomplete="${isReg ? 'new-password' : 'current-password'}">
+        </label>
+        ${isReg ? `<label>Nhập lại mật khẩu *
+          <input name="confirmPw" type="password" required minlength="6" maxlength="100" placeholder="Nhập lại mật khẩu" autocomplete="new-password">
+        </label>` : `<label class="check"><input type="checkbox" name="remember" checked> Duy trì đăng nhập trên trình duyệt này</label>`}
+
+        <div class="captcha-wrap"><div id="recaptchaBox"></div></div>
+
+        <button type="submit" class="btn btn-primary btn-lg" style="width:100%" id="authSubmitBtn">
+          ${isReg ? '✨ Đăng ký tài khoản' : '🔐 Đăng nhập vào web'}
+        </button>
+      </form>
+      <p class="muted small" style="text-align:center;margin:14px 0 0">🔒 Mật khẩu được mã hóa một chiều SHA-256 an toàn · <a class="link" href="privacy.html">Quyền riêng tư</a></p>
+    </div>`;
+
+  if (cfg.recaptchaSiteKey) mountRecaptchaBox();
+  else $('#recaptchaBox').innerHTML = `<div class="muted small">⚠ Chủ web chưa gắn mã Google reCAPTCHA Site Key.</div>`;
+
+  $('#authForm').onsubmit = async (e) => {
+    e.preventDefault();
+    const errEl = $('#authErr'), okEl = $('#authOk'), btn = $('#authSubmitBtn');
+    errEl.classList.remove('show'); okEl.classList.remove('show');
+    const f = Object.fromEntries(new FormData(e.target));
+    const username = f.username.trim().toLowerCase();
+    if (!/^[a-z0-9._@-]{3,40}$/.test(username)) {
+      errEl.textContent = 'Tên tài khoản chỉ gồm chữ thường không dấu, số, dấu chấm, gạch dưới hoặc @ (3–40 ký tự).';
+      errEl.classList.add('show'); return;
+    }
+    if (f.password.length < 6) {
+      errEl.textContent = 'Mật khẩu phải có ít nhất 6 ký tự.';
+      errEl.classList.add('show'); return;
+    }
+    if (isReg && f.password !== f.confirmPw) {
+      errEl.textContent = 'Mật khẩu nhập lại không khớp.';
+      errEl.classList.add('show'); return;
+    }
+    const captchaToken = getCaptchaResponse();
+    if (cfg.recaptchaSiteKey && !captchaToken) {
+      errEl.textContent = 'Vui lòng tích vào ô "Tôi không phải là người máy" trước khi tiếp tục.';
+      errEl.classList.add('show'); return;
+    }
+
+    btn.disabled = true;
+    const origText = btn.textContent;
+    btn.textContent = '⏳ Đang kiểm tra & xác thực...';
+    try {
+      const pwHash = await hashPwClient(username, f.password);
+      if (isReg) {
+        const res = await authCall('register', {
+          username,
+          displayName: f.displayName.trim(),
+          pwHash,
+          captchaToken,
+        });
+        if (res.pending) {
+          renderAuthForm('login', res.message || 'Đã tạo tài khoản! Vui lòng chờ chủ trang web phê duyệt.');
+          return;
+        }
+        enterAuthenticatedApp(res.user, res.sessionToken, true, res);
+        toast(`🎉 Chào mừng ${res.user.displayName}!`);
+      } else {
+        const res = await authCall('login', { username, pwHash, captchaToken });
+        enterAuthenticatedApp(res.user, res.sessionToken, !!f.remember, res);
+        toast(`👋 Xin chào ${res.user.displayName}!`);
+      }
+    } catch (err) {
+      errEl.textContent = '⚠ ' + err.message;
+      errEl.classList.add('show');
+      resetCaptchaWidget();
+      btn.disabled = false;
+      btn.textContent = origText;
+    }
+  };
+}
+
+function enterAuthenticatedApp(user, sessionToken, remember, extra = {}) {
+  const cleanUser = {
+    username: safeStr(user.username, 40).toLowerCase(),
+    displayName: safeStr(user.displayName || user.username, 50),
+    role: user.role === 'admin' ? 'admin' : 'user',
+    docUrl: extra.docUrl || AUTH?.user?.docUrl || '',
+    sheetUrl: extra.sheetUrl || AUTH?.user?.sheetUrl || '',
+  };
+  AUTH = { user: cleanUser, sessionToken: String(sessionToken) };
+  if (remember === true) {
+    localStorage.setItem(AUTH_SESSION_KEY, JSON.stringify(AUTH));
+    sessionStorage.removeItem(AUTH_SESSION_KEY);
+  } else if (remember === false) {
+    sessionStorage.setItem(AUTH_SESSION_KEY, JSON.stringify(AUTH));
+    localStorage.removeItem(AUTH_SESSION_KEY);
+  } else {
+    // Giữ nguyên nơi lưu hiện tại khi verify F5
+    if (localStorage.getItem(AUTH_SESSION_KEY)) localStorage.setItem(AUTH_SESSION_KEY, JSON.stringify(AUTH));
+    else sessionStorage.setItem(AUTH_SESSION_KEY, JSON.stringify(AUTH));
+  }
+
+  // Di chuyển dữ liệu học cũ trên máy vào tài khoản Admin đầu tiên nếu chưa có dữ liệu riêng
+  const userKey = activeDataKey();
+  if (cleanUser.role === 'admin' && !localStorage.getItem(userKey) && localStorage.getItem(KEY)) {
+    localStorage.setItem(userKey, localStorage.getItem(KEY));
+    localStorage.removeItem(KEY);
+  }
+  if (cleanUser.role === 'admin' && !localStorage.getItem(activeGDriveKey()) && localStorage.getItem(GDRIVE_STATE_KEY)) {
+    localStorage.setItem(activeGDriveKey(), localStorage.getItem(GDRIVE_STATE_KEY));
+    localStorage.removeItem(GDRIVE_STATE_KEY);
+  }
+
+  DriveVault.revokeAndClear();
+  S = load();
+  GD = loadGD();
+
+  document.body.classList.remove('auth-locked');
+  $('#authGate').classList.add('hidden');
+  $('#authGate').innerHTML = '';
+
+  const badge = $('#userBadge');
+  if (badge) badge.textContent = cleanUser.displayName;
+  const adminNav = $('#adminNav');
+  if (adminNav) adminNav.style.display = cleanUser.role === 'admin' ? '' : 'none';
+
+  applyTheme();
+  const st = GD.fileId ? (hasValidGDToken() ? 'ok' : 'expired') : (SY.url ? 'ok' : 'off');
+  setSync(st);
+  route();
+
+  if ((GD.fileId && hasValidGDToken()) || SY.url) sync().finally(() => checkNewDay(false));
+  else setTimeout(() => checkNewDay(false), 300);
+}
+
+async function doLogout() {
+  if (!confirm('Đăng xuất khỏi tài khoản hiện tại?')) return;
+  const cur = AUTH;
+  DriveVault.revokeAndClear();
+  AUTH = null;
+  localStorage.removeItem(AUTH_SESSION_KEY);
+  sessionStorage.removeItem(AUTH_SESSION_KEY);
+  closeModal();
+  if (cur?.sessionToken && getAuthSysCfg().apiUrl) {
+    authCall('logout', { username: cur.user.username, sessionToken: cur.sessionToken }).catch(() => {});
+  }
+  renderAuthForm('login', 'Đã đăng xuất tài khoản thành công.');
+}
+
+function accountSettingsPanel() {
+  if (!AUTH?.user) return '';
+  return `<section class="panel">
+    <h2>👤 Tài khoản đang đăng nhập</h2>
+    <p class="small">Tên hiển thị: <b>${esc(AUTH.user.displayName)}</b> · Tài khoản: <code>${esc(AUTH.user.username)}</code> ${isAdmin() ? '<span class="pill ok">👑 Chủ trang web (Admin)</span>' : ''}</p>
+    <div class="row-gap" style="margin-top:10px">
+      <button type="button" class="btn btn-ghost btn-sm" onclick="openChangePwModal()">🔑 Đổi mật khẩu</button>
+      ${isAdmin() ? '<a class="btn btn-ghost btn-sm" href="#/admin">👑 Mở bảng Quản trị & Google Tài liệu</a>' : ''}
+      <button type="button" class="btn btn-danger btn-sm" onclick="doLogout()">🚪 Đăng xuất</button>
+    </div>
+  </section>`;
+}
+
+function openChangePwModal() {
+  openModal(`
+    <h2>🔑 Đổi mật khẩu tài khoản</h2>
+    <form id="chgPwForm" class="form">
+      <label>Mật khẩu hiện tại *<input type="password" name="oldPw" required minlength="6"></label>
+      <label>Mật khẩu mới *<input type="password" name="newPw" required minlength="6"></label>
+      <label>Nhập lại mật khẩu mới *<input type="password" name="newPw2" required minlength="6"></label>
+      <div class="form-actions">
+        <button type="button" class="btn btn-ghost" onclick="closeModal()">Hủy</button>
+        <button type="submit" class="btn btn-primary">Lưu mật khẩu mới</button>
+      </div>
+    </form>`);
+  $('#chgPwForm').onsubmit = async (e) => {
+    e.preventDefault();
+    const f = Object.fromEntries(new FormData(e.target));
+    if (f.newPw !== f.newPw2) { alert('Mật khẩu mới nhập lại không khớp.'); return; }
+    const btn = e.target.querySelector('button[type=submit]');
+    btn.disabled = true;
+    try {
+      const oldPwHash = await hashPwClient(AUTH.user.username, f.oldPw);
+      const newPwHash = await hashPwClient(AUTH.user.username, f.newPw);
+      await authCall('changePw', { username: AUTH.user.username, sessionToken: AUTH.sessionToken, oldPwHash, newPwHash });
+      closeModal();
+      toast('✓ Đã đổi mật khẩu thành công!');
+    } catch (err) {
+      alert('Không đổi được mật khẩu: ' + err.message);
+      btn.disabled = false;
+    }
+  };
+}
+
+/* --- Trang Quản trị dành riêng cho chủ web (Admin) --- */
+async function viewAdmin() {
+  if (!isAdmin()) { location.hash = '#/'; return; }
+  app.innerHTML = `<div class="page-head"><div><h1>👑 Quản trị tài khoản</h1><p class="muted">Đang tải danh sách từ Google Tài liệu & Trang tính của anh...</p></div></div>`;
+  try {
+    const res = await authCall('adminList', { username: AUTH.user.username, sessionToken: AUTH.sessionToken });
+    const docUrl = safeDriveUrl(res.docUrl, '');
+    const sheetUrl = safeDriveUrl(res.sheetUrl, '');
+    app.innerHTML = `
+      <div class="page-head">
+        <div>
+          <h1>👑 Quản trị truy cập trang web</h1>
+          <p class="muted">${res.users.length} tài khoản đã đăng ký · Mọi lượt đăng ký và đăng nhập đều tự động ghi vào Google Tài liệu của anh.</p>
+        </div>
+        <div class="row-gap">
+          <a class="btn btn-primary" href="${esc(docUrl)}" target="_blank" rel="noopener">📄 Mở Google Tài liệu (Nhật ký)</a>
+          <a class="btn btn-ghost" href="${esc(sheetUrl)}" target="_blank" rel="noopener">📊 Mở Google Trang tính</a>
+          <button class="btn btn-ghost btn-sm" onclick="viewAdmin()">🔄 Làm mới</button>
+        </div>
+      </div>
+
+      <section class="panel">
+        <div class="set-row" style="border-top:0;padding:0">
+          <div>
+            <b>Cho phép người đăng ký mới vào học ngay</b>
+            <p class="muted small">Nếu tắt, tài khoản mới sẽ ở trạng thái <b>Chờ duyệt</b> cho tới khi anh bấm Duyệt ở bảng dưới.</p>
+          </div>
+          <label class="switch"><input type="checkbox" id="autoApproveToggle" ${res.autoApprove ? 'checked' : ''}><span class="slider"></span></label>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>👥 Danh sách tài khoản đã đăng ký (${res.users.length})</h2>
+        <div class="admin-table-wrap">
+          <table class="admin-table">
+            <thead>
+              <tr><th>Tài khoản</th><th>Tên hiển thị</th><th>Trạng thái</th><th>Ngày tạo</th><th>Đăng nhập cuối</th><th>Số lần</th><th>Thao tác</th></tr>
+            </thead>
+            <tbody>
+              ${res.users.map((u) => {
+                const stBadge = u.status === 'active'
+                  ? '<span class="pill ok">✓ Đang hoạt động</span>'
+                  : u.status === 'pending'
+                  ? '<span class="pill due">⏳ Chờ duyệt</span>'
+                  : '<span class="pill" style="background:#fff1f1;color:#ef4444">🚫 Đã khóa</span>';
+                const isMe = u.username === AUTH.user.username;
+                return `<tr>
+                  <td><b>${esc(u.username)}</b> ${u.role === 'admin' ? '<span class="pill ok">Admin</span>' : ''}</td>
+                  <td>${esc(u.displayName)}</td>
+                  <td>${stBadge}</td>
+                  <td class="small muted">${esc(u.created || '')}</td>
+                  <td class="small muted">${esc(u.lastLogin || 'Chưa')}</td>
+                  <td><b>${+u.loginCount || 0}</b></td>
+                  <td>
+                    <div class="row-gap">
+                      ${!isMe ? (u.status !== 'active'
+                        ? `<button class="btn btn-primary btn-sm" data-act="activate" data-u="${esc(u.username)}">✓ Duyệt</button>`
+                        : `<button class="btn btn-ghost btn-sm" data-act="block" data-u="${esc(u.username)}">🚫 Khóa</button>`) : ''}
+                      <button class="btn btn-ghost btn-sm" data-act="resetpw" data-u="${esc(u.username)}">🔑 Đặt lại MK</button>
+                      ${!isMe ? `<button class="btn btn-danger btn-sm" data-act="del" data-u="${esc(u.username)}">🗑</button>` : ''}
+                    </div>
+                  </td>
+                </tr>`;
+              }).join('')}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>🕒 Nhật ký đăng nhập gần đây (${res.logs.length} lượt mới nhất)</h2>
+        <div class="admin-table-wrap">
+          <table class="admin-table">
+            <thead><tr><th>Thời gian</th><th>Sự kiện</th><th>Tài khoản</th><th>Tên</th><th>Thiết bị / Trình duyệt</th><th>Ghi chú</th></tr></thead>
+            <tbody>
+              ${res.logs.map((l) => `<tr>
+                <td class="small muted" style="white-space:nowrap">${esc(l.time)}</td>
+                <td><b>${esc(l.event)}</b></td>
+                <td><code>${esc(l.username)}</code></td>
+                <td>${esc(l.displayName)}</td>
+                <td class="small muted">${esc(l.ua)}</td>
+                <td class="small">${esc(l.note)}</td>
+              </tr>`).join('')}
+            </tbody>
+          </table>
+        </div>
+      </section>`;
+
+    $('#autoApproveToggle').onchange = async (e) => {
+      try {
+        await authCall('adminSetAutoApprove', { username: AUTH.user.username, sessionToken: AUTH.sessionToken, autoApprove: e.target.checked });
+        toast('Đã cập nhật chế độ phê duyệt');
+      } catch (err) { alert(err.message); e.target.checked = !e.target.checked; }
+    };
+
+    app.querySelectorAll('[data-act]').forEach((b) => {
+      b.onclick = async () => {
+        const act = b.dataset.act, targetUser = b.dataset.u;
+        try {
+          if (act === 'activate' || act === 'block') {
+            const newStatus = act === 'activate' ? 'active' : 'blocked';
+            if (newStatus === 'blocked' && !confirm(`Khóa tài khoản "${targetUser}"? Người này sẽ bị đăng xuất ngay và không thể vào trang web nữa.`)) return;
+            await authCall('adminSetStatus', { username: AUTH.user.username, sessionToken: AUTH.sessionToken, targetUser, newStatus });
+            toast(`Đã cập nhật trạng thái cho ${targetUser}`);
+            viewAdmin();
+          } else if (act === 'resetpw') {
+            const np = prompt(`Nhập mật khẩu mới đặt lại cho tài khoản "${targetUser}" (ít nhất 6 ký tự):`);
+            if (!np) return;
+            if (np.length < 6) { alert('Mật khẩu phải có ít nhất 6 ký tự.'); return; }
+            const tempPwHash = await hashPwClient(targetUser, np);
+            await authCall('adminResetPw', { username: AUTH.user.username, sessionToken: AUTH.sessionToken, targetUser, tempPwHash });
+            toast(`✓ Đã đặt lại mật khẩu mới cho ${targetUser}`);
+          } else if (act === 'del') {
+            if (!confirm(`Xóa vĩnh viễn tài khoản "${targetUser}"?`)) return;
+            await authCall('adminDeleteUser', { username: AUTH.user.username, sessionToken: AUTH.sessionToken, targetUser });
+            toast(`Đã xóa tài khoản ${targetUser}`);
+            viewAdmin();
+          }
+        } catch (err) { alert('Lỗi: ' + err.message); }
+      };
+    });
+  } catch (err) {
+    app.innerHTML = `<div class="panel"><h2>⚠ Không tải được dữ liệu quản trị</h2><p class="muted">${esc(err.message)}</p><button class="btn btn-primary" onclick="viewAdmin()">Thử lại</button></div>`;
+  }
+}
+
+/* --- Màn hình thiết lập lần đầu cho Chủ trang web --- */
+function copyAuthScript() {
+  copyBox('Code Google Apps Script – Quản lý Tài khoản & Ghi Google Tài liệu', AUTH_APPS_SCRIPT,
+    '<p class="muted small">Sao chép toàn bộ đoạn code này dán vào <b>script.google.com</b>, nhớ dán <b>RECAPTCHA_SECRET</b> ở dòng trên cùng rồi bấm Triển khai → Ứng dụng web.</p>');
+}
+
+function renderAuthSetupGate() {
+  const cfg = getAuthSysCfg();
+  const host = location.hostname || 'rocky22-claude.github.io';
+  const gate = $('#authGate');
+  gate.classList.remove('hidden');
+  document.body.classList.add('auth-locked');
+  gate.innerHTML = `
+    <div class="auth-card wide-card">
+      <div class="auth-top">
+        <div class="logo">🧠 Flash<span>EN</span> · <span class="small">Thiết lập Cổng Đăng nhập</span></div>
+        <button type="button" class="theme-btn" onclick="toggleTheme()">${isDarkTheme() ? '☀️' : '🌙'}</button>
+      </div>
+      <h2>🔐 Kích hoạt Hệ thống Tài khoản, CAPTCHA & Google Tài liệu</h2>
+      <p class="muted small">Làm 3 bước dưới đây (khoảng 3 phút) để tự động tạo file <b>Google Tài liệu</b> ghi danh sách tài khoản & nhật ký đăng nhập trên Drive của anh, kèm hộp kiểm <b>"Tôi không phải là người máy"</b>:</p>
+
+      <details class="guide-box" open>
+        <summary>📖 Hướng dẫn 3 bước cho chủ trang web</summary>
+        <ol class="guide small">
+          <li><b>Lấy mã chống người máy (Google reCAPTCHA v2):</b>
+            <br>Mở <a class="link" href="https://www.google.com/recaptcha/admin/create" target="_blank" rel="noopener">google.com/recaptcha/admin/create</a> → Nhãn: <code>FlashEN</code> → chọn <b>Dựa trên thách thức (v2)</b> → chọn <b>Hộp kiểm "Tôi không phải là người máy"</b> → Mục <b>Miền (Domains)</b> thêm: <code>${esc(host)}</code> → Gửi → copy <b>Khóa trang web (Site Key)</b> và <b>Khóa bí mật (Secret Key)</b>.
+          </li>
+          <li><b>Tạo máy chủ ghi vào Google Tài liệu của anh:</b>
+            <br>Mở <a class="link" href="https://script.google.com/home/projects/create" target="_blank" rel="noopener">script.google.com</a> → xóa code cũ, bấm <button type="button" class="btn btn-ghost btn-sm" onclick="copyAuthScript()">📋 Lấy code Quản lý Tài khoản</button> dán vào.
+            <br>• Ở dòng đầu <code>var RECAPTCHA_SECRET = '...'</code>: dán <b>Secret Key</b> ở bước 1 vào → bấm 💾 <b>Lưu</b>.
+            <br>• Bấm <b>Triển khai (Deploy) → Tùy chọn triển khai mới → Ứng dụng web (Web app)</b> → chọn <b>Thực thi với tư cách: Tôi</b> và <b>Quyền truy cập: Bất kỳ ai (Anyone)</b> → Cấp quyền → copy <b>URL ứng dụng web</b> (đuôi <code>/exec</code>).
+          </li>
+          <li>Dán <b>URL ứng dụng web (/exec)</b> và <b>reCAPTCHA Site Key</b> vào ô dưới đây (và gửi 2 dòng này vào khung chat cho trợ lý AI để gắn cứng cố định lên web cho mọi người; <i>lưu ý KHÔNG gửi Secret Key</i>).
+            <br><b>Tài khoản đầu tiên đăng ký sẽ tự động được cấp quyền Chủ trang web (👑 Admin)!</b>
+          </li>
+        </ol>
+      </details>
+
+      <form id="authSetupForm" class="form">
+        <label>URL Google Apps Script Quản lý Tài khoản (đuôi /exec) *
+          <input name="apiUrl" required placeholder="https://script.google.com/macros/s/.../exec" value="${esc(cfg.apiUrl)}" autocomplete="off">
+        </label>
+        <label>Google reCAPTCHA v2 Site Key *
+          <input name="siteKey" required placeholder="6Lc..." value="${esc(cfg.recaptchaSiteKey)}" autocomplete="off">
+        </label>
+        <div class="form-actions">
+          ${cfg.apiUrl ? `<button type="button" class="btn btn-ghost" onclick="renderAuthForm('login')">← Quay lại Đăng nhập</button>` : ''}
+          <button type="submit" class="btn btn-primary">🚀 Kích hoạt Cổng Đăng nhập</button>
+        </div>
+      </form>
+    </div>`;
+
+  $('#authSetupForm').onsubmit = (e) => {
+    e.preventDefault();
+    const f = Object.fromEntries(new FormData(e.target));
+    const apiUrl = f.apiUrl.trim(), recaptchaSiteKey = f.siteKey.trim();
+    if (!/^https:\/\/script\.google(usercontent)?\.com\/.+/.test(apiUrl)) {
+      alert('URL phải là đường dẫn Google Apps Script có dạng https://script.google.com/macros/s/.../exec');
+      return;
+    }
+    localStorage.setItem(AUTH_CFG_KEY, JSON.stringify({ apiUrl, recaptchaSiteKey }));
+    toast('✓ Đã lưu cấu hình! Hãy tạo tài khoản Admin đầu tiên.');
+    renderAuthForm('register', 'Hệ thống đã sẵn sàng! Tài khoản đầu tiên anh tạo ngay bây giờ sẽ là tài khoản Chủ trang web (👑 Admin).');
+  };
+}
+
+const AUTH_APPS_SCRIPT = [
+  '/**',
+  ' * FlashEN – Hệ thống Đăng ký, Đăng nhập, Chống người máy (reCAPTCHA) & Ghi vào Google Tài liệu',
+  ' * Tự động tạo thư mục "FlashEN - Quản trị Tài khoản" chứa file Google Tài liệu & Google Trang tính trên Drive của anh.',
+  ' * Mật khẩu người dùng được mã hóa một chiều (Salted Iterated SHA-256) chuẩn bảo mật.',
+  ' */',
+  "var RECAPTCHA_SECRET = 'DAN-SECRET-KEY-VAO-DAY'; // <<< DÁN KHÓA BÍ MẬT (SECRET KEY) RECAPTCHA V2 VÀO ĐÂY",
+  "var ALLOWED_HOST = 'rocky22-claude.github.io';   // Chỉ cho phép xác thực CAPTCHA từ tên miền web của anh",
+  "var FOLDER_NAME = 'FlashEN - Quản trị Tài khoản';",
+  "var DOC_NAME = 'Danh sách & Nhật ký Đăng nhập FlashEN';",
+  "var SHEET_NAME = 'CSDL Tài khoản FlashEN (Quản trị)';",
+  '',
+  "function doGet() { return out_({ ok: true, service: 'FlashEN Auth Gate' }); }",
+  '',
+  'function doPost(e) {',
+  '  var req;',
+  "  try { req = JSON.parse(e.postData.contents); } catch (err) { return out_({ ok: false, error: 'Dữ liệu không hợp lệ' }); }",
+  '  var lock = LockService.getScriptLock();',
+  '  lock.waitLock(20000);',
+  '  try {',
+  '    return handle_(req);',
+  '  } catch (err) {',
+  "    return out_({ ok: false, error: 'Lỗi máy chủ: ' + err.message });",
+  '  } finally {',
+  '    lock.releaseLock();',
+  '  }',
+  '}',
+  '',
+  'function handle_(req) {',
+  '  var act = String(req.action || "");',
+  '  var ua = String(req.ua || "").slice(0, 140);',
+  '  var store = getStore_();',
+  '  var ss = store.ss, doc = store.doc;',
+  '  var shUsers = ss.getSheetByName("TaiKhoan");',
+  '  var shLogs = ss.getSheetByName("NhatKy");',
+  '  var shCfg = ss.getSheetByName("CaiDat");',
+  '',
+  '  if (act === "register") {',
+  '    var cap = verifyCaptcha_(req.captchaToken);',
+  '    if (!cap.ok) return out_(cap);',
+  '    var u = normUser_(req.username);',
+  '    var name = String(req.displayName || "").trim().slice(0, 50);',
+  '    var pw = String(req.pwHash || "");',
+  '    if (!/^[a-z0-9._@-]{3,40}$/.test(u)) return out_({ ok: false, error: "Tên tài khoản không hợp lệ (3-40 ký tự)" });',
+  '    if (!name) return out_({ ok: false, error: "Vui lòng nhập tên hiển thị" });',
+  '    if (!/^[a-f0-9]{64}$/.test(pw)) return out_({ ok: false, error: "Mã băm mật khẩu không hợp lệ" });',
+  '    if (findUserRow_(shUsers, u) > 0) return out_({ ok: false, error: "Tên tài khoản này đã có người đăng ký" });',
+  '',
+  '    var isFirst = shUsers.getLastRow() <= 1;',
+  '    var autoApp = getAutoApprove_(shCfg);',
+  '    var role = isFirst ? "admin" : "user";',
+  '    var status = (isFirst || autoApp) ? "active" : "pending";',
+  '    var salt = Utilities.getUuid();',
+  '    var hashed = hashServer_(pw, salt);',
+  '    var now = fmtNow_();',
+  '    var tok = "", tokHash = "", exp = 0;',
+  '    if (status === "active") {',
+  '      tok = Utilities.getUuid() + "-" + Utilities.getUuid();',
+  '      tokHash = sha256Hex_(tok);',
+  '      exp = Date.now() + 7 * 86400000;',
+  '    }',
+  '    shUsers.appendRow([u, name, role, status, hashed, salt, now, status === "active" ? now : "", status === "active" ? 1 : 0, tokHash, exp]);',
+  '    addLog_(shLogs, now, "ĐĂNG KÝ MỚI", u, name, ua, role === "admin" ? "Tài khoản Chủ web (Admin)" : (status === "pending" ? "Chờ Admin duyệt" : "Đã kích hoạt"));',
+  '    syncDoc_(ss, doc);',
+  '    if (status === "pending") return out_({ ok: true, pending: true, message: "Đăng ký thành công! Tài khoản đang chờ chủ trang web phê duyệt." });',
+  '    var resp = { ok: true, user: { username: u, displayName: name, role: role }, sessionToken: tok };',
+  '    if (role === "admin") { resp.docUrl = doc.getUrl(); resp.sheetUrl = ss.getUrl(); }',
+  '    return out_(resp);',
+  '  }',
+  '',
+  '  if (act === "login") {',
+  '    var u = normUser_(req.username);',
+  '    var cache = CacheService.getScriptCache();',
+  '    var bfKey = "bf_" + u;',
+  '    var fails = +(cache.get(bfKey) || 0);',
+  '    if (fails >= 5) return out_({ ok: false, error: "Tài khoản tạm khóa 10 phút do nhập sai mật khẩu quá 5 lần" });',
+  '    var cap = verifyCaptcha_(req.captchaToken);',
+  '    if (!cap.ok) return out_(cap);',
+  '    var pw = String(req.pwHash || "");',
+  '    var rowIdx = findUserRow_(shUsers, u);',
+  '    var now = fmtNow_();',
+  '    if (rowIdx < 0) return out_({ ok: false, error: "Sai tên tài khoản hoặc mật khẩu" });',
+  '    var row = shUsers.getRange(rowIdx, 1, 1, 11).getValues()[0];',
+  '    var expect = String(row[4]), salt = String(row[5]);',
+  '    if (!safeEq_(hashServer_(pw, salt), expect)) {',
+  '      cache.put(bfKey, String(fails + 1), 600);',
+  '      addLog_(shLogs, now, "SAI MẬT KHẨU", u, row[1], ua, "Lần sai thứ " + (fails + 1));',
+  '      syncDoc_(ss, doc);',
+  '      return out_({ ok: false, error: "Sai tên tài khoản hoặc mật khẩu" });',
+  '    }',
+  '    cache.remove(bfKey);',
+  '    if (row[3] === "blocked") {',
+  '      addLog_(shLogs, now, "BỊ CHẶN VÀO WEB", u, row[1], ua, "Tài khoản đang bị khóa");',
+  '      syncDoc_(ss, doc);',
+  '      return out_({ ok: false, error: "Tài khoản này đã bị chủ trang web khóa quyền truy cập" });',
+  '    }',
+  '    if (row[3] === "pending") return out_({ ok: false, error: "Tài khoản đang chờ chủ trang web phê duyệt" });',
+  '',
+  '    var tok = Utilities.getUuid() + "-" + Utilities.getUuid();',
+  '    var cnt = (+row[8] || 0) + 1;',
+  '    shUsers.getRange(rowIdx, 8, 1, 4).setValues([[now, cnt, sha256Hex_(tok), Date.now() + 7 * 86400000]]);',
+  '    addLog_(shLogs, now, "ĐĂNG NHẬP", u, row[1], ua, "Vào trang web (lần #" + cnt + ")");',
+  '    syncDoc_(ss, doc);',
+  '    var resp = { ok: true, user: { username: u, displayName: row[1], role: row[2] }, sessionToken: tok };',
+  '    if (row[2] === "admin") { resp.docUrl = doc.getUrl(); resp.sheetUrl = ss.getUrl(); }',
+  '    return out_(resp);',
+  '  }',
+  '',
+  '  if (act === "verify") {',
+  '    var v = checkSession_(shUsers, req.username, req.sessionToken);',
+  '    if (!v.ok) return out_(v);',
+  '    var resp = { ok: true, user: v.user };',
+  '    if (v.user.role === "admin") { resp.docUrl = doc.getUrl(); resp.sheetUrl = ss.getUrl(); }',
+  '    return out_(resp);',
+  '  }',
+  '',
+  '  if (act === "logout") {',
+  '    var v = checkSession_(shUsers, req.username, req.sessionToken);',
+  '    if (v.ok) {',
+  '      shUsers.getRange(v.rowIdx, 10, 1, 2).setValues([["", 0]]);',
+  '      addLog_(shLogs, fmtNow_(), "ĐĂNG XUẤT", v.user.username, v.user.displayName, ua, "Người dùng đăng xuất");',
+  '      syncDoc_(ss, doc);',
+  '    }',
+  '    return out_({ ok: true });',
+  '  }',
+  '',
+  '  if (act === "changePw") {',
+  '    var v = checkSession_(shUsers, req.username, req.sessionToken);',
+  '    if (!v.ok) return out_(v);',
+  '    var newPw = String(req.newPwHash || "");',
+  '    if (!/^[a-f0-9]{64}$/.test(newPw)) return out_({ ok: false, error: "Mật khẩu mới không hợp lệ" });',
+  '    var row = shUsers.getRange(v.rowIdx, 1, 1, 11).getValues()[0];',
+  '    if (!safeEq_(hashServer_(String(req.oldPwHash || ""), String(row[5])), String(row[4]))) {',
+  '      return out_({ ok: false, error: "Mật khẩu hiện tại không đúng" });',
+  '    }',
+  '    var newSalt = Utilities.getUuid();',
+  '    shUsers.getRange(v.rowIdx, 5, 1, 2).setValues([[hashServer_(newPw, newSalt), newSalt]]);',
+  '    addLog_(shLogs, fmtNow_(), "ĐỔI MẬT KHẨU", v.user.username, v.user.displayName, ua, "Tự đổi mật khẩu");',
+  '    syncDoc_(ss, doc);',
+  '    return out_({ ok: true });',
+  '  }',
+  '',
+  '  // Các thao tác dưới đây bắt buộc quyền Chủ trang web (Admin)',
+  '  var adm = checkSession_(shUsers, req.username, req.sessionToken);',
+  '  if (!adm.ok || adm.user.role !== "admin") return out_({ ok: false, error: "Không có quyền Quản trị viên" });',
+  '',
+  '  if (act === "adminList") {',
+  '    var uVals = shUsers.getLastRow() > 1 ? shUsers.getRange(2, 1, shUsers.getLastRow() - 1, 9).getValues() : [];',
+  '    var users = uVals.map(function(r) {',
+  '      return { username: r[0], displayName: r[1], role: r[2], status: r[3], created: r[6], lastLogin: r[7], loginCount: r[8] };',
+  '    });',
+  '    var lLast = shLogs.getLastRow();',
+  '    var lCount = Math.min(50, Math.max(0, lLast - 1));',
+  '    var lVals = lCount > 0 ? shLogs.getRange(lLast - lCount + 1, 1, lCount, 6).getValues().reverse() : [];',
+  '    var logs = lVals.map(function(r) {',
+  '      return { time: r[0], event: r[1], username: r[2], displayName: r[3], ua: r[4], note: r[5] };',
+  '    });',
+  '    return out_({ ok: true, users: users, logs: logs, autoApprove: getAutoApprove_(shCfg), docUrl: doc.getUrl(), sheetUrl: ss.getUrl() });',
+  '  }',
+  '',
+  '  if (act === "adminSetStatus") {',
+  '    var tu = normUser_(req.targetUser);',
+  '    var st = String(req.newStatus || "");',
+  '    if (tu === adm.user.username) return out_({ ok: false, error: "Không thể tự khóa tài khoản Admin của chính mình" });',
+  '    if (["active", "blocked", "pending"].indexOf(st) < 0) return out_({ ok: false, error: "Trạng thái không hợp lệ" });',
+  '    var rIdx = findUserRow_(shUsers, tu);',
+  '    if (rIdx < 0) return out_({ ok: false, error: "Không tìm thấy tài khoản" });',
+  '    shUsers.getRange(rIdx, 4).setValue(st);',
+  '    if (st !== "active") shUsers.getRange(rIdx, 10, 1, 2).setValues([["", 0]]);',
+  '    addLog_(shLogs, fmtNow_(), st === "active" ? "ADMIN MỞ KHÓA/DUYỆT" : "ADMIN KHÓA TK", tu, "", ua, "Thực hiện bởi " + adm.user.username);',
+  '    syncDoc_(ss, doc);',
+  '    return out_({ ok: true });',
+  '  }',
+  '',
+  '  if (act === "adminResetPw") {',
+  '    var tu = normUser_(req.targetUser);',
+  '    var tp = String(req.tempPwHash || "");',
+  '    if (!/^[a-f0-9]{64}$/.test(tp)) return out_({ ok: false, error: "Mã băm mật khẩu không hợp lệ" });',
+  '    var rIdx = findUserRow_(shUsers, tu);',
+  '    if (rIdx < 0) return out_({ ok: false, error: "Không tìm thấy tài khoản" });',
+  '    var ns = Utilities.getUuid();',
+  '    shUsers.getRange(rIdx, 5, 1, 2).setValues([[hashServer_(tp, ns), ns]]);',
+  '    if (tu !== adm.user.username) shUsers.getRange(rIdx, 10, 1, 2).setValues([["", 0]]);',
+  '    addLog_(shLogs, fmtNow_(), "ADMIN ĐẶT LẠI MK", tu, "", ua, "Thực hiện bởi " + adm.user.username);',
+  '    syncDoc_(ss, doc);',
+  '    return out_({ ok: true });',
+  '  }',
+  '',
+  '  if (act === "adminDeleteUser") {',
+  '    var tu = normUser_(req.targetUser);',
+  '    if (tu === adm.user.username) return out_({ ok: false, error: "Không thể tự xóa tài khoản Admin" });',
+  '    var rIdx = findUserRow_(shUsers, tu);',
+  '    if (rIdx < 0) return out_({ ok: false, error: "Không tìm thấy tài khoản" });',
+  '    shUsers.deleteRow(rIdx);',
+  '    addLog_(shLogs, fmtNow_(), "ADMIN XÓA TK", tu, "", ua, "Thực hiện bởi " + adm.user.username);',
+  '    syncDoc_(ss, doc);',
+  '    return out_({ ok: true });',
+  '  }',
+  '',
+  '  if (act === "adminSetAutoApprove") {',
+  '    shCfg.getRange(2, 2).setValue(req.autoApprove ? "true" : "false");',
+  '    syncDoc_(ss, doc);',
+  '    return out_({ ok: true });',
+  '  }',
+  '',
+  '  return out_({ ok: false, error: "Lệnh không hợp lệ" });',
+  '}',
+  '',
+  'function verifyCaptcha_(token) {',
+  '  if (!RECAPTCHA_SECRET || RECAPTCHA_SECRET === "DAN-SECRET-KEY-VAO-DAY") {',
+  '    return { ok: false, error: "Chủ web chưa dán RECAPTCHA_SECRET vào dòng đầu của Apps Script" };',
+  '  }',
+  '  if (!token) return { ok: false, error: "Vui lòng tích vào ô Tôi không phải là người máy" };',
+  '  var r = UrlFetchApp.fetch("https://www.google.com/recaptcha/api/siteverify", {',
+  '    method: "post",',
+  '    payload: { secret: RECAPTCHA_SECRET, response: String(token) }',
+  '  });',
+  '  var j = JSON.parse(r.getContentText());',
+  '  if (!j.success) return { ok: false, error: "Xác thực người máy không hợp lệ hoặc đã hết hạn, vui lòng tích lại" };',
+  '  if (ALLOWED_HOST && j.hostname && j.hostname !== ALLOWED_HOST && j.hostname !== "localhost") {',
+  '    return { ok: false, error: "Tên miền xác thực CAPTCHA không khớp (" + j.hostname + ")" };',
+  '  }',
+  '  return { ok: true };',
+  '}',
+  '',
+  'function checkSession_(shUsers, username, sessionToken) {',
+  '  var u = normUser_(username);',
+  '  var tok = String(sessionToken || "");',
+  '  if (!u || !tok) return { ok: false, error: "Chưa đăng nhập" };',
+  '  var rIdx = findUserRow_(shUsers, u);',
+  '  if (rIdx < 0) return { ok: false, error: "Tài khoản không tồn tại" };',
+  '  var row = shUsers.getRange(rIdx, 1, 1, 11).getValues()[0];',
+  '  if (row[3] !== "active") return { ok: false, error: "Tài khoản đã bị khóa hoặc chưa duyệt" };',
+  '  if (!row[9] || Date.now() > (+row[10] || 0)) return { ok: false, error: "Phiên đăng nhập đã hết hạn" };',
+  '  if (!safeEq_(sha256Hex_(tok), String(row[9]))) return { ok: false, error: "Phiên đăng nhập không hợp lệ" };',
+  '  return { ok: true, rowIdx: rIdx, user: { username: row[0], displayName: row[1], role: row[2] } };',
+  '}',
+  '',
+  'function getStore_() {',
+  '  var props = PropertiesService.getScriptProperties();',
+  '  var folder = null, ss = null, doc = null;',
+  '  try { if (props.getProperty("FOLDER_ID")) folder = DriveApp.getFolderById(props.getProperty("FOLDER_ID")); } catch (e) {}',
+  '  if (!folder || folder.isTrashed()) {',
+  '    var fit = DriveApp.getFoldersByName(FOLDER_NAME);',
+  '    folder = fit.hasNext() ? fit.next() : DriveApp.createFolder(FOLDER_NAME);',
+  '    props.setProperty("FOLDER_ID", folder.getId());',
+  '  }',
+  '  try { if (props.getProperty("SHEET_ID")) ss = SpreadsheetApp.openById(props.getProperty("SHEET_ID")); } catch (e) {}',
+  '  if (!ss) {',
+  '    ss = SpreadsheetApp.create(SHEET_NAME);',
+  '    DriveApp.getFileById(ss.getId()).moveTo(folder);',
+  '    props.setProperty("SHEET_ID", ss.getId());',
+  '    var s1 = ss.getSheets()[0]; s1.setName("TaiKhoan");',
+  '    s1.appendRow(["Username", "TenHienThi", "VaiTro", "TrangThai", "PasswordHash_SHA256", "Salt", "NgayTao", "LanDangNhapCuoi", "SoLanDangNhap", "SessionHash", "SessionExp"]);',
+  '    s1.setFrozenRows(1);',
+  '    var s2 = ss.insertSheet("NhatKy");',
+  '    s2.appendRow(["ThoiGian", "SuKien", "Username", "TenHienThi", "ThietBi", "GhiChu"]);',
+  '    s2.setFrozenRows(1);',
+  '    var s3 = ss.insertSheet("CaiDat");',
+  '    s3.appendRow(["Khoa", "GiaTri"]);',
+  '    s3.appendRow(["auto_approve", "true"]);',
+  '  }',
+  '  try { if (props.getProperty("DOC_ID")) doc = DocumentApp.openById(props.getProperty("DOC_ID")); } catch (e) {}',
+  '  if (!doc) {',
+  '    doc = DocumentApp.create(DOC_NAME);',
+  '    DriveApp.getFileById(doc.getId()).moveTo(folder);',
+  '    props.setProperty("DOC_ID", doc.getId());',
+  '    syncDoc_(ss, doc);',
+  '  }',
+  '  return { folder: folder, ss: ss, doc: doc };',
+  '}',
+  '',
+  'function syncDoc_(ss, doc) {',
+  '  var shUsers = ss.getSheetByName("TaiKhoan");',
+  '  var shLogs = ss.getSheetByName("NhatKy");',
+  '  var body = doc.getBody();',
+  '  body.clear();',
+  '  body.getChild(0).asParagraph().setText("📋 DANH SÁCH TÀI KHOẢN & NHẬT KÝ TRUY CẬP FLASHEN").setHeading(DocumentApp.ParagraphHeading.HEADING1);',
+  '  var uLast = shUsers.getLastRow();',
+  '  var uCount = Math.max(0, uLast - 1);',
+  '  body.appendParagraph("Cập nhật tự động lúc: " + fmtNow_() + "  |  Tổng số tài khoản: " + uCount + "  |  Mật khẩu được mã hóa một chiều SHA-256 an toàn.");',
+  '  body.appendParagraph("1. Danh sách tài khoản đã đăng ký").setHeading(DocumentApp.ParagraphHeading.HEADING2);',
+  '  var rows = [["Tài khoản", "Tên hiển thị", "Vai trò", "Trạng thái", "Ngày tạo", "Đăng nhập cuối", "Số lần"]];',
+  '  if (uCount > 0) {',
+  '    var uVals = shUsers.getRange(2, 1, uCount, 9).getValues();',
+  '    for (var i = 0; i < uVals.length; i++) {',
+  '      var r = uVals[i];',
+  '      rows.push([String(r[0]), String(r[1]), String(r[2]), String(r[3]), String(r[6]), String(r[7] || "-"), String(r[8] || 0)]);',
+  '    }',
+  '  }',
+  '  body.appendTable(rows);',
+  '  body.appendParagraph("2. Nhật ký ai đã vào trang web (100 lượt gần nhất)").setHeading(DocumentApp.ParagraphHeading.HEADING2);',
+  '  var lLast = shLogs.getLastRow();',
+  '  var lCount = Math.min(100, Math.max(0, lLast - 1));',
+  '  if (lCount === 0) {',
+  '    body.appendParagraph("Chưa có lượt truy cập nào.");',
+  '  } else {',
+  '    var lVals = shLogs.getRange(lLast - lCount + 1, 1, lCount, 6).getValues().reverse();',
+  '    for (var j = 0; j < lVals.length; j++) {',
+  '      var l = lVals[j];',
+  '      body.appendListItem("[" + l[0] + "] " + l[1] + " — Tài khoản: " + l[2] + (l[3] ? " (" + l[3] + ")" : "") + (l[5] ? " · " + l[5] : ""));',
+  '    }',
+  '  }',
+  '  doc.saveAndClose();',
+  '}',
+  '',
+  'function addLog_(shLogs, time, ev, u, name, ua, note) {',
+  '  shLogs.appendRow([time, ev, u, name, ua, note]);',
+  '}',
+  'function getAutoApprove_(shCfg) {',
+  '  return String(shCfg.getRange(2, 2).getValue()).toLowerCase() !== "false";',
+  '}',
+  'function findUserRow_(shUsers, u) {',
+  '  var last = shUsers.getLastRow();',
+  '  if (last <= 1) return -1;',
+  '  var vals = shUsers.getRange(2, 1, last - 1, 1).getValues();',
+  '  for (var i = 0; i < vals.length; i++) if (String(vals[i][0]) === u) return i + 2;',
+  '  return -1;',
+  '}',
+  'function normUser_(s) { return String(s || "").trim().toLowerCase(); }',
+  'function fmtNow_() { return Utilities.formatDate(new Date(), "Asia/Ho_Chi_Minh", "dd/MM/yyyy HH:mm:ss"); }',
+  'function sha256Hex_(str) {',
+  '  var d = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, str, Utilities.Charset.UTF_8);',
+  '  var out = "";',
+  '  for (var i = 0; i < d.length; i++) out += ("0" + (d[i] & 0xff).toString(16)).slice(-2);',
+  '  return out;',
+  '}',
+  'function hashServer_(clientHash, salt) {',
+  '  var h = salt + ":" + clientHash;',
+  '  for (var i = 0; i < 1000; i++) h = sha256Hex_(h + ":" + salt);',
+  '  return h;',
+  '}',
+  'function safeEq_(a, b) {',
+  '  if (a.length !== b.length) return false;',
+  '  var diff = 0;',
+  '  for (var i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);',
+  '  return diff === 0;',
+  '}',
+  'function out_(o) {',
+  '  return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON);',
+  '}'
+].join('\n');
+
+/* --- Khởi động Cổng xác thực trước khi mở trang web --- */
+async function bootApp() {
+  applyTheme();
+  const cfg = getAuthSysCfg();
+  if (!cfg.apiUrl) {
+    renderAuthSetupGate();
+    return;
+  }
+  if (AUTH?.sessionToken && AUTH?.user?.username) {
+    const gate = $('#authGate');
+    gate.classList.remove('hidden');
+    gate.innerHTML = `<div class="auth-card" style="text-align:center;padding:44px 24px"><div style="font-size:2.4rem">🔐</div><h2 style="margin-top:10px">Đang kiểm tra phiên đăng nhập...</h2><p class="muted small">Vui lòng đợi giây lát</p></div>`;
+    try {
+      const res = await authCall('verify', { username: AUTH.user.username, sessionToken: AUTH.sessionToken });
+      enterAuthenticatedApp(res.user, AUTH.sessionToken, null, res);
+      return;
+    } catch (e) {
+      AUTH = null;
+      localStorage.removeItem(AUTH_SESSION_KEY);
+      sessionStorage.removeItem(AUTH_SESSION_KEY);
+    }
+  }
+  renderAuthForm('login');
+}
+
+bootApp();
+
+setInterval(() => { if (!document.body.classList.contains('auth-locked') && dkey() !== activeDayKey) checkNewDay(true); }, 30000);
 document.addEventListener('visibilitychange', () => {
+  if (document.body.classList.contains('auth-locked')) return;
   if (document.visibilityState === 'visible' && dkey() !== activeDayKey) checkNewDay(true);
   if (!hasAnySync()) return;
   if (GD.fileId && !hasValidGDToken()) { setSync('expired'); return; }

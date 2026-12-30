@@ -81,7 +81,7 @@ if (darkMQ?.addEventListener) {
 /* ================== LƯU & ĐỒNG BỘ GOOGLE DRIVE TRỰC TIẾP (OAUTH + GOOGLE PICKER) ================== */
 // Khi gắn cố định clientId (và apiKey) tại đây rồi đẩy lên GitHub Pages, mọi người dùng chỉ cần bấm "Lưu tiến độ" -> chọn file trên Google Drive!
 const GDRIVE_APP_DEFAULT = {
-  clientId: '',
+  clientId: '895244386129-pgi05kq2a5ova2goo2gdjf7l0ma4n6dn.apps.googleusercontent.com',
   apiKey: '',
 };
 const GDRIVE_CFG_KEY = 'flashen.gdcfg';

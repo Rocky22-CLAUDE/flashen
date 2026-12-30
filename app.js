@@ -172,6 +172,8 @@ function isDarkTheme() {
 function applyTheme() {
   const dark = isDarkTheme();
   document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  const tc = $('#themeColorMeta');
+  if (tc) tc.setAttribute('content', dark ? '#0f111a' : '#5b4ef0');
   const btn = $('#themeToggle');
   if (btn) {
     btn.textContent = dark ? '☀️' : '🌙';
@@ -1257,6 +1259,7 @@ function viewHome() {
   const hour = new Date().getHours();
   const hi = hour < 11 ? 'Chào buổi sáng' : hour < 14 ? 'Chào buổi trưa' : hour < 18 ? 'Chào buổi chiều' : 'Chào buổi tối';
   app.innerHTML = `
+  ${pwaInstallBanner()}
   ${driveReconnectBanner()}
   ${backupBanner()}
   <section class="hero">
@@ -1679,6 +1682,7 @@ function viewSettings() {
   app.innerHTML = `
   <div class="page-head"><div><h1>Cài đặt</h1><p class="muted">Dữ liệu được lưu tự động trong trình duyệt này.</p></div></div>
   <div class="settings">
+    ${pwaSettingsPanel()}
     ${accountSettingsPanel()}
     ${syncPanel()}
     <section class="panel">
@@ -2049,6 +2053,7 @@ function renderAuthForm(tab = 'login', msg = '') {
           ${isReg ? '✨ Đăng ký tài khoản' : '🔐 Đăng nhập vào web'}
         </button>
       </form>
+      ${!isStandaloneApp() ? `<button type="button" class="btn btn-ghost" style="width:100%;margin-top:10px" onclick="installAppPrompt()">📲 Tải App FlashEN về màn hình chính</button>` : ''}
       <p class="muted small" style="text-align:center;margin:14px 0 0">🔒 Mật khẩu được mã hóa một chiều SHA-256 an toàn · <a class="link" href="privacy.html">Quyền riêng tư</a></p>
     </div>`;
 
@@ -2767,6 +2772,148 @@ const AUTH_APPS_SCRIPT = [
   '  return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON);',
   '}'
 ].join('\n');
+
+/* ================== CÀI ĐẶT APP TRÊN ĐIỆN THOẠI (PWA) ================== */
+let deferredInstallPrompt = null;
+const PWA_HIDE_KEY = 'flashen.pwa.hide';
+
+function isStandaloneApp() {
+  return !!(
+    window.matchMedia?.('(display-mode: standalone)').matches ||
+    window.matchMedia?.('(display-mode: fullscreen)').matches ||
+    window.navigator.standalone === true
+  );
+}
+
+window.addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault();
+  deferredInstallPrompt = e;
+  if (!document.body.classList.contains('auth-locked') && !SES && $('#modal').classList.contains('hidden')) {
+    const p = location.hash.replace(/^#\/?/, '').split('/')[0];
+    if (!p || p === 'settings') route();
+  }
+});
+
+window.addEventListener('appinstalled', () => {
+  deferredInstallPrompt = null;
+  toast('🎉 Đã cài đặt ứng dụng FlashEN về máy!');
+  if (!document.body.classList.contains('auth-locked') && !SES) route();
+});
+
+if ('serviceWorker' in navigator && /^https?:/.test(location.protocol)) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('./sw.js').catch(() => {});
+  });
+}
+
+function dismissPwaBanner() {
+  sessionStorage.setItem(PWA_HIDE_KEY, '1');
+  route();
+}
+
+function pwaInstallBanner() {
+  if (isStandaloneApp() || sessionStorage.getItem(PWA_HIDE_KEY) === '1') return '';
+  return `<div class="pwa-banner">
+    <img src="icon-192.png" alt="FlashEN" class="pwa-ico">
+    <div class="grow">
+      <b>📲 Cài ứng dụng FlashEN lên điện thoại</b>
+      <div class="muted small">Mở toàn màn hình mượt như App gốc, có biểu tượng riêng ngoài màn hình chính và dùng được cả khi mạng yếu.</div>
+    </div>
+    <div class="row-gap">
+      <button type="button" class="btn btn-primary btn-sm" onclick="installAppPrompt()">📲 Tải App ngay</button>
+      <button type="button" class="btn btn-ghost btn-sm" onclick="dismissPwaBanner()">Ẩn</button>
+    </div>
+  </div>`;
+}
+
+function pwaSettingsPanel() {
+  if (isStandaloneApp()) {
+    return `<section class="panel">
+      <h2>📲 Ứng dụng FlashEN <span class="pill ok">✓ Đã cài đặt App</span></h2>
+      <p class="muted small">Anh đang sử dụng FlashEN ở chế độ Ứng dụng độc lập toàn màn hình. Mọi bản nâng cấp tính năng mới vẫn được tự động cập nhật mỗi khi có mạng.</p>
+    </section>`;
+  }
+  return `<section class="panel">
+    <h2>📲 Tải ứng dụng FlashEN về điện thoại / máy tính</h2>
+    <p class="muted small">Cài biểu tượng <b>FlashEN</b> ra màn hình chính để mở nhanh 1 chạm toàn màn hình (không còn thanh địa chỉ trình duyệt), hoạt động trên cả <b>Android</b>, <b>iPhone/iPad</b> và <b>Máy tính</b>.</p>
+    <div class="row-gap" style="margin-top:10px">
+      <button type="button" class="btn btn-primary" onclick="installAppPrompt()">📲 Cài đặt ứng dụng ngay</button>
+    </div>
+  </section>`;
+}
+
+async function installAppPrompt() {
+  if (isStandaloneApp()) {
+    toast('✓ FlashEN đã được cài đặt trên máy của bạn!');
+    return;
+  }
+  // Nếu trình duyệt hỗ trợ cài trực tiếp 1 chạm (Android Chrome / Samsung Internet / Edge / PC Chrome)
+  if (deferredInstallPrompt) {
+    try {
+      deferredInstallPrompt.prompt();
+      const choice = await deferredInstallPrompt.userChoice;
+      if (choice?.outcome === 'accepted') deferredInstallPrompt = null;
+      return;
+    } catch (e) {}
+  }
+
+  const ua = navigator.userAgent || '';
+  const isInApp = /Zalo|FBAN|FBAV|Instagram|Line\/|TikTok/i.test(ua);
+  const isIOS = /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  const appUrl = 'https://rocky22-claude.github.io/flashen/';
+
+  if (isInApp) {
+    openModal(`
+      <div style="text-align:center">
+        <img src="icon-192.png" alt="FlashEN" style="width:64px;height:64px;border-radius:16px;margin-bottom:8px">
+        <h2>📲 Mở bằng Trình duyệt để tải App</h2>
+      </div>
+      <p class="muted small">Bạn đang mở link bên trong Zalo / Messenger nên hệ thống điện thoại chưa cho cài App trực tiếp. Chỉ cần làm 2 bước sau:</p>
+      <ol class="guide small" style="margin:12px 0">
+        <li>Bấm vào dấu <b><code>⋯</code> (3 chấm)</b> ở góc trên cùng bên phải màn hình.</li>
+        <li>Chọn <b>"Mở bằng trình duyệt"</b> (Chrome trên Android, hoặc Safari trên iPhone), rồi bấm lại nút <b>📲 Tải App</b>!</li>
+      </ol>
+      <div class="form-actions">
+        <button type="button" class="btn btn-ghost" onclick="closeModal()">Đóng</button>
+        <button type="button" class="btn btn-primary" id="copyPwaLinkBtn">📋 Sao chép link web</button>
+      </div>`);
+    $('#copyPwaLinkBtn').onclick = () => {
+      if (navigator.clipboard) navigator.clipboard.writeText(appUrl).then(() => toast('✓ Đã sao chép link! Hãy dán vào Chrome / Safari.'));
+    };
+    return;
+  }
+
+  if (isIOS) {
+    openModal(`
+      <div style="text-align:center">
+        <img src="icon-192.png" alt="FlashEN" style="width:64px;height:64px;border-radius:16px;margin-bottom:8px">
+        <h2>📲 Cài App FlashEN trên iPhone / iPad</h2>
+      </div>
+      <p class="muted small">Trên iPhone (trình duyệt <b>Safari</b> hoặc <b>Chrome</b>), anh làm 3 chạm sau để tải App ra màn hình chính:</p>
+      <ol class="guide" style="margin:12px 0">
+        <li>Bấm biểu tượng <b>Chia sẻ (Share <code>⬆️</code>)</b> ở thanh dưới cùng Safari (hoặc góc trên phải nếu dùng Chrome).</li>
+        <li>Kéo danh sách xuống và chọn <b>"Thêm vào MH chính"</b> <i>(Add to Home Screen ➕)</i>.</li>
+        <li>Bấm nút <b>"Thêm" (Add)</b> ở góc trên bên phải — biểu tượng ứng dụng <b>FlashEN</b> sẽ xuất hiện ngay trên màn hình điện thoại như App tải từ App Store!</li>
+      </ol>
+      <div class="form-actions">
+        <button type="button" class="btn btn-primary" style="width:100%" onclick="closeModal()">Đã hiểu</button>
+      </div>`);
+    return;
+  }
+
+  openModal(`
+    <div style="text-align:center">
+      <img src="icon-192.png" alt="FlashEN" style="width:64px;height:64px;border-radius:16px;margin-bottom:8px">
+      <h2>📲 Cài App FlashEN về thiết bị</h2>
+    </div>
+    <ol class="guide" style="margin:12px 0">
+      <li><b>Trên điện thoại Android (Chrome):</b> Bấm dấu <b><code>⋮</code> (3 chấm)</b> ở góc trên bên phải trình duyệt → chọn <b>"Cài đặt ứng dụng" (Install app)</b> hoặc <b>"Thêm vào màn hình chính"</b>.</li>
+      <li><b>Trên máy tính (Chrome / Edge):</b> Bấm biểu tượng cài đặt <b><code>⊕</code> / màn hình có mũi tên xuống</b> ở góc phải thanh địa chỉ trình duyệt → bấm <b>Cài đặt (Install)</b>.</li>
+    </ol>
+    <div class="form-actions">
+      <button type="button" class="btn btn-primary" style="width:100%" onclick="closeModal()">Đóng</button>
+    </div>`);
+}
 
 /* --- Khởi động Cổng xác thực trước khi mở trang web --- */
 async function bootApp() {

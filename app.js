@@ -31,8 +31,8 @@ const EMOJIS = ['📘', '☀️', '💬', '🤖', '✈️', '💼', '🍔', '�
 /* ================== HỆ THỐNG TÀI KHOẢN, CHỐNG NGƯỜI MÁY & GHI GOOGLE TÀI LIỆU ================== */
 // Sau khi anh tạo Apps Script & Google reCAPTCHA, gắn cứng 2 thông số công khai này vào đây là mọi người mở web đều phải qua cổng Đăng nhập + CAPTCHA!
 const AUTH_SYSTEM_DEFAULT = {
-  apiUrl: '',
-  recaptchaSiteKey: '',
+  apiUrl: 'https://script.google.com/macros/s/AKfycbyc4pg4Q6POpQPAK-_433zKf7h_LCdqd7EjkAf221Jv5yGAOW9fayINyda907MiTm8/exec',
+  recaptchaSiteKey: '6LfeiFQuAAAAAG64gafrzi4zp74KZD2HEj8CDfGM',
 };
 const AUTH_CFG_KEY = 'flashen.authcfg';
 const AUTH_SESSION_KEY = 'flashen.auth.session';
@@ -2424,7 +2424,7 @@ const AUTH_APPS_SCRIPT = [
   "var DOC_NAME = 'Danh sách & Nhật ký Đăng nhập FlashEN';",
   "var SHEET_NAME = 'CSDL Tài khoản FlashEN (Quản trị)';",
   '',
-  "function doGet() { return out_({ ok: true, service: 'FlashEN Auth Gate' }); }",
+  "function doGet() { return out_({ ok: true, service: 'FlashEN Auth Gate', v: 2 }); }",
   '',
   'function doPost(e) {',
   '  var req;',

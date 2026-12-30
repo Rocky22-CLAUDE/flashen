@@ -1,11 +1,26 @@
 'use strict';
-/* ================== TIỆN ÍCH ================== */
+// Chống nhúng trang web vào iframe giả mạo (Anti-Clickjacking)
+if (window.top !== window.self) {
+  try { window.top.location = window.self.location.href; } catch (e) { document.documentElement.innerHTML = ''; throw new Error('Blocked framing'); }
+}
+
+/* ================== TIỆN ÍCH & BẢO MẬT DỮ LIỆU ================== */
 const KEY = 'flashen.data.v1';
 const DAY = 86400000;
 const $ = (s) => document.querySelector(s);
 const app = $('#app');
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 9);
+const safeId = (s) => (/^[a-zA-Z0-9_-]{1,48}$/.test(String(s ?? '')) ? String(s) : uid());
+const safeStr = (s, max = 1000) => String(s ?? '').slice(0, max).trim();
+const isBadKey = (k) => k === '__proto__' || k === 'constructor' || k === 'prototype';
+function safeDriveUrl(u, fileId) {
+  try {
+    const p = new URL(String(u || ''));
+    if (p.protocol === 'https:' && (p.hostname === 'drive.google.com' || p.hostname === 'docs.google.com')) return p.toString();
+  } catch (e) {}
+  return fileId ? `https://drive.google.com/file/d/${encodeURIComponent(safeId(fileId))}/view` : 'https://drive.google.com';
+}
 const dkey = (t = Date.now()) => { const d = new Date(t); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 const sod = (t = Date.now()) => { const d = new Date(t); d.setHours(0, 0, 0, 0); return d.getTime(); };
 const eod = () => sod() + DAY - 1;
@@ -16,13 +31,77 @@ const EMOJIS = ['📘', '☀️', '💬', '🤖', '✈️', '💼', '🍔', '�
 /* ================== DỮ LIỆU ================== */
 function newCard(deckId, f) {
   return {
-    id: uid(), deckId,
-    front: String(f.front || '').trim(), back: String(f.back || '').trim(),
-    phonetic: String(f.phonetic || '').trim(), example: String(f.example || '').trim(),
+    id: uid(), deckId: safeId(deckId),
+    front: safeStr(f.front, 500), back: safeStr(f.back, 500),
+    phonetic: safeStr(f.phonetic, 200), example: safeStr(f.example, 1000),
     ef: 2.5, interval: 0, reps: 0, lapses: 0, due: 0, last: null, created: Date.now(), u: Date.now(),
   };
 }
 function defaultSettings() { return { newPerDay: 20, autoSpeak: true, rate: 0.9, typeMode: false, theme: 'auto' }; }
+function sanitizeData(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  if (!Array.isArray(raw.decks) || !Array.isArray(raw.cards)) return null;
+  const decks = raw.decks.slice(0, 500).map((d) => ({
+    id: safeId(d?.id),
+    name: safeStr(d?.name || 'Bộ thẻ', 80),
+    desc: safeStr(d?.desc, 200),
+    emoji: safeStr(d?.emoji || '📘', 16),
+    created: Number.isFinite(+d?.created) ? +d.created : Date.now(),
+    u: Number.isFinite(+d?.u) ? +d.u : Date.now(),
+  }));
+  const deckSet = new Set(decks.map((d) => d.id));
+  const cards = raw.cards.slice(0, 50000).filter((c) => c && deckSet.has(safeId(c.deckId))).map((c) => ({
+    id: safeId(c.id),
+    deckId: safeId(c.deckId),
+    front: safeStr(c.front, 500),
+    back: safeStr(c.back, 500),
+    phonetic: safeStr(c.phonetic, 200),
+    example: safeStr(c.example, 1000),
+    ef: Math.min(5, Math.max(1.3, Number.isFinite(+c.ef) ? +c.ef : 2.5)),
+    interval: Math.max(0, Number.isFinite(+c.interval) ? Math.round(+c.interval) : 0),
+    reps: Math.max(0, Number.isFinite(+c.reps) ? Math.round(+c.reps) : 0),
+    lapses: Math.max(0, Number.isFinite(+c.lapses) ? Math.round(+c.lapses) : 0),
+    due: Math.max(0, Number.isFinite(+c.due) ? +c.due : 0),
+    last: c.last && Number.isFinite(+c.last) ? +c.last : null,
+    created: Number.isFinite(+c.created) ? +c.created : Date.now(),
+    u: Number.isFinite(+c.u) ? +c.u : Date.now(),
+  })).filter((c) => c.front && c.back);
+  const log = {};
+  if (raw.log && typeof raw.log === 'object') {
+    for (const k of Object.keys(raw.log)) {
+      if (isBadKey(k) || !/^\d{4}-\d{2}-\d{2}$/.test(k)) continue;
+      const x = raw.log[k];
+      if (x && typeof x === 'object') {
+        log[k] = {
+          rev: Math.max(0, Number.isFinite(+x.rev) ? Math.round(+x.rev) : 0),
+          nw: Math.max(0, Number.isFinite(+x.nw) ? Math.round(+x.nw) : 0),
+          ci: Math.max(0, Number.isFinite(+x.ci) ? Math.round(+x.ci) : 0),
+        };
+      }
+    }
+  }
+  const deleted = {};
+  if (raw.deleted && typeof raw.deleted === 'object') {
+    for (const k of Object.keys(raw.deleted)) {
+      if (isBadKey(k) || !/^[a-zA-Z0-9_-]{1,48}$/.test(k)) continue;
+      if (Number.isFinite(+raw.deleted[k])) deleted[k] = +raw.deleted[k];
+    }
+  }
+  const st = raw.settings && typeof raw.settings === 'object' ? raw.settings : {};
+  const settings = {
+    newPerDay: Math.max(0, Math.min(500, Number.isFinite(+st.newPerDay) ? Math.round(+st.newPerDay) : 20)),
+    autoSpeak: typeof st.autoSpeak === 'boolean' ? st.autoSpeak : true,
+    rate: Math.max(0.5, Math.min(1.3, Number.isFinite(+st.rate) ? +st.rate : 0.9)),
+    typeMode: !!st.typeMode,
+    theme: ['light', 'dark', 'auto'].includes(st.theme) ? st.theme : 'auto',
+  };
+  return {
+    decks, cards, log, deleted, settings,
+    settingsU: Number.isFinite(+raw.settingsU) ? +raw.settingsU : 0,
+    lastBackup: Number.isFinite(+raw.lastBackup) ? +raw.lastBackup : undefined,
+    snoozeBackup: Number.isFinite(+raw.snoozeBackup) ? +raw.snoozeBackup : undefined,
+  };
+}
 function seed() {
   const s = { decks: [], cards: [], log: {}, deleted: {}, settings: defaultSettings() };
   SAMPLE_DECKS.forEach((d) => {
@@ -34,10 +113,8 @@ function seed() {
 }
 function load() {
   try {
-    const s = JSON.parse(localStorage.getItem(KEY));
-    if (s && Array.isArray(s.decks) && Array.isArray(s.cards)) {
-      return { log: {}, deleted: {}, ...s, settings: { ...defaultSettings(), ...(s.settings || {}) } };
-    }
+    const clean = sanitizeData(JSON.parse(localStorage.getItem(KEY)));
+    if (clean) return clean;
   } catch (e) { /* ignore */ }
   return seed();
 }
@@ -91,14 +168,61 @@ const SYNC_KEY = 'flashen.sync'; // tương thích ngược với Apps Script n�
 function getGDriveCfg() {
   let local = {};
   try { local = JSON.parse(localStorage.getItem(GDRIVE_CFG_KEY)) || {}; } catch (e) {}
+  // Khóa chặt Client ID chính chủ trên tên miền chính thức để chống kẻ xấu gài Client ID giả mạo
+  const lockedClient = GDRIVE_APP_DEFAULT.clientId && location.hostname.endsWith('github.io')
+    ? GDRIVE_APP_DEFAULT.clientId
+    : (local.clientId || GDRIVE_APP_DEFAULT.clientId || '');
   return {
-    clientId: (local.clientId || GDRIVE_APP_DEFAULT.clientId || '').trim(),
+    clientId: lockedClient.trim(),
     apiKey: (local.apiKey || GDRIVE_APP_DEFAULT.apiKey || '').trim(),
   };
 }
-let GD = (() => { try { return JSON.parse(localStorage.getItem(GDRIVE_STATE_KEY)) || {}; } catch (e) { return {}; } })();
-const saveGD = () => localStorage.setItem(GDRIVE_STATE_KEY, JSON.stringify(GD));
-const hasValidGDToken = () => !!(GD.token && GD.expiresAt && Date.now() < GD.expiresAt - 30000);
+
+// Két sắt cách ly OAuth Token trong bộ nhớ RAM (KHÔNG lưu token xuống localStorage hay gắn lên window)
+const DriveVault = (() => {
+  let accessToken = '';
+  let expiresAt = 0;
+  return {
+    isValid: () => !!(accessToken && Date.now() < expiresAt - 30000),
+    setToken: (tok, ttlSec) => {
+      accessToken = String(tok || '');
+      expiresAt = Date.now() + ((+ttlSec || 3599) * 1000);
+    },
+    revokeAndClear: () => {
+      const tok = accessToken;
+      accessToken = ''; expiresAt = 0;
+      if (tok && window.google?.accounts?.oauth2?.revoke) {
+        try { window.google.accounts.oauth2.revoke(tok, () => {}); } catch (e) {}
+      }
+    },
+    configurePicker: (builder) => builder.setOAuthToken(accessToken),
+    // Chỉ cho phép đính kèm Bearer token tới đúng máy chủ chính thức www.googleapis.com
+    fetchGoogle: (url, opts = {}) => {
+      const u = new URL(url);
+      if (u.protocol !== 'https:' || u.hostname !== 'www.googleapis.com') {
+        throw new Error('Đã chặn gửi token tới tên miền không được phép');
+      }
+      return fetch(u.toString(), {
+        ...opts,
+        headers: { ...(opts.headers || {}), Authorization: 'Bearer ' + accessToken },
+      });
+    },
+  };
+})();
+
+let GD = (() => {
+  try {
+    const raw = JSON.parse(localStorage.getItem(GDRIVE_STATE_KEY)) || {};
+    // Xóa bỏ hoàn toàn token cũ nếu từng lưu trên đĩa trước đây
+    delete raw.token; delete raw.expiresAt;
+    return raw;
+  } catch (e) { return {}; }
+})();
+const saveGD = () => {
+  const { token, expiresAt, ...safeMeta } = GD;
+  localStorage.setItem(GDRIVE_STATE_KEY, JSON.stringify(safeMeta));
+};
+const hasValidGDToken = () => DriveVault.isValid();
 
 let SY = (() => { try { return JSON.parse(localStorage.getItem(SYNC_KEY)) || {}; } catch (e) { return {}; } })();
 const saveSY = () => localStorage.setItem(SYNC_KEY, JSON.stringify(SY));
@@ -143,16 +267,14 @@ async function gdriveRequestToken(interactive = true) {
       hint: GD.email || '',
       callback: async (resp) => {
         if (resp.error) { reject(new Error(resp.error_description || resp.error)); return; }
-        GD.token = resp.access_token;
-        GD.expiresAt = Date.now() + ((+resp.expires_in || 3599) * 1000);
+        DriveVault.setToken(resp.access_token, resp.expires_in);
         try {
-          const u = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
-            headers: { Authorization: 'Bearer ' + GD.token },
-          }).then((r) => (r.ok ? r.json() : null));
-          if (u?.email) GD.email = u.email;
+          const u = await DriveVault.fetchGoogle('https://www.googleapis.com/oauth2/v3/userinfo')
+            .then((r) => (r.ok ? r.json() : null));
+          if (u?.email) GD.email = safeStr(u.email, 120);
         } catch (e) {}
         saveGD();
-        resolve(GD.token);
+        resolve(true);
       },
       error_callback: (err) => reject(new Error(err?.message || 'Đã đóng cửa sổ đăng nhập Google')),
     });
@@ -166,12 +288,9 @@ async function gdFetch(url, opts = {}) {
     setSync('expired');
     throw new Error('Phiên Google Drive đã hết hạn – hãy bấm "Kết nối lại Drive"');
   }
-  const r = await fetch(url, {
-    ...opts,
-    headers: { Authorization: 'Bearer ' + GD.token, ...(opts.headers || {}) },
-  });
+  const r = await DriveVault.fetchGoogle(url, opts);
   if (r.status === 401 || r.status === 403) {
-    GD.expiresAt = 0; saveGD(); setSync('expired');
+    DriveVault.revokeAndClear(); setSync('expired');
     throw new Error('Phiên đăng nhập hết hạn – hãy bấm "Kết nối lại Drive"');
   }
   if (r.status === 404) {
@@ -189,7 +308,7 @@ async function gdriveReadFile(fileId) {
   const r = await gdFetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`);
   const txt = await r.text();
   if (!txt || !txt.trim()) return null;
-  try { return JSON.parse(txt); } catch (e) { return null; }
+  try { return sanitizeData(JSON.parse(txt)); } catch (e) { return null; }
 }
 
 async function gdriveWriteFile(fileId, dataObj, isUnload = false) {
@@ -203,7 +322,8 @@ async function gdriveWriteFile(fileId, dataObj, isUnload = false) {
 }
 
 async function gdriveEnsureFolder(folderName = 'FlashEN') {
-  const q = encodeURIComponent(`mimeType='application/vnd.google-apps.folder' and name='${folderName}' and trashed=false`);
+  const safeFolder = String(folderName).replace(/['\\]/g, '');
+  const q = encodeURIComponent(`mimeType='application/vnd.google-apps.folder' and name='${safeFolder}' and trashed=false`);
   const r = await gdFetch(`https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name)&pageSize=1`);
   const j = await r.json();
   if (j.files?.length) return j.files[0].id;
@@ -263,13 +383,12 @@ async function pickDriveFile() {
         .setSelectFolderEnabled(true)
         .setMimeTypes('application/vnd.google-apps.folder')
         .setLabel('Chọn thư mục để tạo file mới');
-      const builder = new P.PickerBuilder()
+      const builder = DriveVault.configurePicker(new P.PickerBuilder()
         .setTitle('Chọn file lưu tiến độ trên Google Drive (hoặc chọn thư mục để tạo mới)')
-        .setOAuthToken(GD.token)
         .setDeveloperKey(cfg.apiKey)
         .setOrigin(window.location.protocol + '//' + window.location.host)
         .addView(docsView)
-        .addView(folderView)
+        .addView(folderView))
         .setCallback(async (data) => {
           if (data[P.Response.ACTION] === P.Action.PICKED) {
             const doc = data[P.Response.DOCUMENTS][0];
@@ -481,7 +600,7 @@ async function gdriveReconnect() {
 }
 
 function openDriveStatusModal() {
-  const driveUrl = GD.webViewLink || (GD.fileId ? `https://drive.google.com/file/d/${GD.fileId}/view` : 'https://drive.google.com');
+  const driveUrl = safeDriveUrl(GD.webViewLink, GD.fileId);
   openModal(`
     <h2>☁️ Tự động lưu Google Drive <span class="pill ok">Đang bật</span></h2>
     <div class="drive-info-box">
@@ -499,7 +618,8 @@ function openDriveStatusModal() {
 }
 
 function disconnectGDrive() {
-  if (!confirm('Ngắt tự động lưu Google Drive trên trình duyệt này? (File trên Google Drive và dữ liệu trên máy vẫn giữ nguyên)')) return;
+  if (!confirm('Ngắt tự động lưu & thu hồi phiên đăng nhập Google Drive trên trình duyệt này? (File trên Google Drive và dữ liệu trên máy vẫn giữ nguyên)')) return;
+  DriveVault.revokeAndClear();
   GD = {}; saveGD(); closeModal(); setSync(SY.url ? 'ok' : 'off'); route();
 }
 
@@ -546,6 +666,11 @@ function openGDriveAppSetupModal() {
 
 /* --- Logic gộp & tự động đồng bộ nền --- */
 async function api(action, data, cfg = SY) {
+  let u;
+  try { u = new URL(String(cfg?.url || '')); } catch (e) { throw new Error('URL không hợp lệ'); }
+  if (u.protocol !== 'https:' || (u.hostname !== 'script.google.com' && u.hostname !== 'script.googleusercontent.com')) {
+    throw new Error('Đã chặn kết nối tới máy chủ không phải Google Apps Script');
+  }
   let r;
   try {
     r = await fetch(cfg.url, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ key: cfg.key, action, data }) });
@@ -611,9 +736,10 @@ async function sync(opts = {}) {
     } else if (SY.url) {
       if (!opts.forcePush) {
         const r = await api('pull');
-        if (r.data && Array.isArray(r.data.cards)) {
+        const cleanRemote = sanitizeData(r.data);
+        if (cleanRemote) {
           const before = JSON.stringify(syncData());
-          data = merge(syncData(), r.data);
+          data = merge(syncData(), cleanRemote);
           if (JSON.stringify(data) !== before) {
             S = { ...S, ...data }; save(true); applyTheme();
             if (!SES && $('#modal').classList.contains('hidden')) route();
@@ -674,9 +800,10 @@ async function connectSync(url, key) {
   toast('Đang kết nối Google Drive...');
   try {
     const r = await api('pull', null, cfg);
-    if (r.data && Array.isArray(r.data.cards) && (r.data.cards.length || r.data.decks.length)) {
-      const useRemote = confirm(`Trên Google Drive đã có dữ liệu (${r.data.decks.length} bộ thẻ, ${r.data.cards.length} thẻ).\n\nOK = Dùng dữ liệu trên Drive (thay dữ liệu trên máy này) – khuyên dùng\nHủy = Gộp chung dữ liệu máy này với Drive`);
-      if (useRemote) { S = { log: {}, deleted: {}, ...r.data, settings: { ...defaultSettings(), ...(r.data.settings || {}) }, lastBackup: S.lastBackup }; save(true); applyTheme(); }
+    const cleanRemote = sanitizeData(r.data);
+    if (cleanRemote && (cleanRemote.cards.length || cleanRemote.decks.length)) {
+      const useRemote = confirm(`Trên Google Drive đã có dữ liệu (${cleanRemote.decks.length} bộ thẻ, ${cleanRemote.cards.length} thẻ).\n\nOK = Dùng dữ liệu trên Drive (thay dữ liệu trên máy này) – khuyên dùng\nHủy = Gộp chung dữ liệu máy này với Drive`);
+      if (useRemote) { S = { ...cleanRemote, lastBackup: S.lastBackup }; save(true); applyTheme(); }
     }
     SY = { url, key, lastSync: 0 }; saveSY();
     await sync();
@@ -887,7 +1014,7 @@ function openNewDayPrompt() {
 }
 function openCheckinModal(ym) {
   const now = new Date();
-  let [y, m] = ym ? ym.split('-').map(Number) : [now.getFullYear(), now.getMonth() + 1];
+  let [y, m] = (ym && /^\d{4}-\d{2}$/.test(ym)) ? ym.split('-').map(Number) : [now.getFullYear(), now.getMonth() + 1];
   const prevD = new Date(y, m - 2, 1), nextD = new Date(y, m, 1);
   const prevYm = `${prevD.getFullYear()}-${String(prevD.getMonth() + 1).padStart(2, '0')}`;
   const nextYm = `${nextD.getFullYear()}-${String(nextD.getMonth() + 1).padStart(2, '0')}`;
@@ -1003,7 +1130,11 @@ function download(name, text, type = 'application/json') {
 }
 function readFile(accept, cb) {
   const i = document.createElement('input'); i.type = 'file'; i.accept = accept;
-  i.onchange = () => { const f = i.files[0]; if (!f) return; const r = new FileReader(); r.onload = () => cb(r.result, f.name); r.readAsText(f, 'utf-8'); };
+  i.onchange = () => {
+    const f = i.files[0]; if (!f) return;
+    if (f.size > 10 * 1024 * 1024) { alert('File quá lớn (tối đa 10 MB) để đảm bảo an toàn.'); return; }
+    const r = new FileReader(); r.onload = () => cb(r.result, f.name); r.readAsText(f, 'utf-8');
+  };
   i.click();
 }
 // Mỗi dòng: từ | nghĩa | phiên âm | ví dụ   (ngăn cách bằng | hoặc Tab)
@@ -1029,8 +1160,15 @@ function route() {
     case 'study': return startStudy(a, b);
     case 'settings': return viewSettings();
     case 'connect': {
-      try { const o = decCode(decodeURIComponent(a || '')); history.replaceState(null, '', '#/settings'); return connectSync(o.u, o.k); }
-      catch (e) { alert('Link kết nối không hợp lệ'); location.hash = '#/settings'; return; }
+      try {
+        const o = decCode(decodeURIComponent(a || ''));
+        history.replaceState(null, '', '#/settings');
+        if (!/^https:\/\/script\.google(usercontent)?\.com\/.+/.test(String(o?.u || ''))) throw 0;
+        if (!confirm(`Bạn có chắc muốn kết nối đồng bộ tới địa chỉ Google Apps Script này không?\n\n${o.u}\n\n(Chỉ bấm OK nếu đây là mã do chính bạn tạo ra)`)) {
+          location.hash = '#/settings'; return;
+        }
+        return connectSync(o.u, o.k);
+      } catch (e) { alert('Link kết nối không hợp lệ'); location.hash = '#/settings'; return; }
     }
     default: return viewHome();
   }
@@ -1053,11 +1191,12 @@ function heatmap() {
     <div class="hm-legend">Ít <span class="hm l0"></span><span class="hm l1"></span><span class="hm l2"></span><span class="hm l3"></span><span class="hm l4"></span> Nhiều</div>`;
 }
 function deckCard(d) {
-  const c = counts(d.id);
+  const did = safeId(d.id);
+  const c = counts(did);
   const pct = c.total ? Math.round((c.mastered / c.total) * 100) : 0;
   return `<div class="deck-card">
-    <a href="#/deck/${d.id}" class="deck-main">
-      <div class="deck-emoji">${d.emoji || '📘'}</div>
+    <a href="#/deck/${did}" class="deck-main">
+      <div class="deck-emoji">${esc(d.emoji || '📘')}</div>
       <div><h3>${esc(d.name)}</h3><p>${esc(d.desc || '')}</p></div>
     </a>
     <div class="deck-meta">
@@ -1065,8 +1204,8 @@ function deckCard(d) {
     </div>
     <div class="progress" title="Đã thuộc ${pct}%"><div style="width:${pct}%"></div></div>
     <div class="deck-actions">
-      <a class="btn btn-primary btn-sm" href="#/study/${d.id}/srs">▶ Ôn tập</a>
-      <a class="btn btn-ghost btn-sm" href="#/study/${d.id}/free">Luyện tự do</a>
+      <a class="btn btn-primary btn-sm" href="#/study/${did}/srs">▶ Ôn tập</a>
+      <a class="btn btn-ghost btn-sm" href="#/study/${did}/free">Luyện tự do</a>
     </div>
   </div>`;
 }
@@ -1179,7 +1318,7 @@ function importDeckFile() {
     try {
       const j = JSON.parse(text);
       if (j.type !== 'flashen-deck' || !Array.isArray(j.cards)) throw 0;
-      deck = { name: j.name, desc: j.desc || '', emoji: j.emoji || '📘', cards: j.cards.map((c) => ({ front: c[0], phonetic: c[1], back: c[2], example: c[3] })) };
+      deck = { name: safeStr(j.name || 'Bộ thẻ', 80), desc: safeStr(j.desc, 200), emoji: safeStr(j.emoji || '📘', 16), cards: j.cards.slice(0, 10000).map((c) => ({ front: c?.[0], phonetic: c?.[1], back: c?.[2], example: c?.[3] })) };
     } catch (e) {
       const cards = parseLines(text);
       if (!cards.length) return alert('File không hợp lệ. Hãy dùng file bộ thẻ .json đã xuất, hoặc file .txt mỗi dòng: từ | nghĩa | phiên âm | ví dụ');
@@ -1199,14 +1338,15 @@ function cardStatus(c) {
   const n = Math.ceil((c.due - sod()) / DAY);
   return `<span class="pill ${c.interval >= 21 ? 'ok' : ''}">${c.interval >= 21 ? '✓ ' : ''}Ôn sau ${fmtDays(n)}</span>`;
 }
-function viewDeck(id) {
-  const d = S.decks.find((x) => x.id === id);
+function viewDeck(rawId) {
+  const d = S.decks.find((x) => x.id === rawId);
   if (!d) { location.hash = '#/decks'; return; }
+  const id = safeId(d.id);
   const c = counts(id);
   app.innerHTML = `
   <a href="#/decks" class="crumb">← Tất cả bộ thẻ</a>
   <section class="deck-head panel">
-    <div class="deck-emoji big">${d.emoji || '📘'}</div>
+    <div class="deck-emoji big">${esc(d.emoji || '📘')}</div>
     <div class="grow">
       <h1>${esc(d.name)}</h1>
       <p class="muted">${esc(d.desc || '')}</p>
@@ -1243,8 +1383,8 @@ function viewDeck(id) {
         </div>
         <div class="cr-status">${cardStatus(x)}</div>
         <div class="cr-act">
-          <button class="icon-btn" onclick="editCard('${x.id}')" title="Sửa">✎</button>
-          <button class="icon-btn danger" onclick="deleteCard('${x.id}')" title="Xóa">🗑</button>
+          <button class="icon-btn" onclick="editCard('${safeId(x.id)}')" title="Sửa">✎</button>
+          <button class="icon-btn danger" onclick="deleteCard('${safeId(x.id)}')" title="Xóa">🗑</button>
         </div>
       </div>`).join('') : `<div class="empty">${q ? 'Không tìm thấy thẻ phù hợp.' : 'Bộ thẻ trống. Nhấn <b>+ Thêm thẻ</b> hoặc <b>Thêm hàng loạt</b>.'}</div>`;
   };
@@ -1567,7 +1707,7 @@ function viewSettings() {
 function syncPanel() {
   const cfg = getGDriveCfg();
   if (GD.fileId) {
-    const driveUrl = GD.webViewLink || `https://drive.google.com/file/d/${GD.fileId}/view`;
+    const driveUrl = safeDriveUrl(GD.webViewLink, GD.fileId);
     return `<section class="panel sync-panel">
       <h2>☁️ Tự động lưu Google Drive <span class="pill ${hasValidGDToken() ? 'ok' : 'due'}">${hasValidGDToken() ? 'Đang tự động lưu' : 'Chờ kích hoạt phiên'}</span></h2>
       <p class="small">Tài khoản: <b>${esc(GD.email || 'Google Drive')}</b> · File: <b>📄 ${esc(GD.fileName || 'flashen-progress.json')}</b></p>
@@ -1655,9 +1795,10 @@ function importAll() {
     try {
       const j = JSON.parse(text);
       if (j.type === 'flashen-deck') return alert('Đây là file bộ thẻ. Hãy vào mục "Bộ thẻ" → "Nhập bộ thẻ từ file".');
-      if (!Array.isArray(j.decks) || !Array.isArray(j.cards)) throw 0;
-      if (!confirm(`Khôi phục ${j.decks.length} bộ thẻ, ${j.cards.length} thẻ? Dữ liệu hiện tại sẽ bị thay thế.`)) return;
-      S = { log: {}, deleted: {}, ...j, settings: { ...defaultSettings(), ...(j.settings || {}) }, lastBackup: Date.now() };
+      const clean = sanitizeData(j);
+      if (!clean) throw 0;
+      if (!confirm(`Khôi phục ${clean.decks.length} bộ thẻ, ${clean.cards.length} thẻ? Dữ liệu hiện tại sẽ bị thay thế.`)) return;
+      S = { ...clean, lastBackup: Date.now() };
       S.cards.forEach((c) => c.u = Date.now()); S.decks.forEach((d) => d.u = Date.now());
       save(true); applyTheme(); sync({ forcePush: true }); toast('Đã khôi phục dữ liệu'); location.hash = '#/';
     } catch (e) { alert('File sao lưu không hợp lệ.'); }

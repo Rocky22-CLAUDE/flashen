@@ -817,11 +817,11 @@ function setSync(st) {
   const btn = $('#saveDriveBtn');
   if (btn) {
     btn.className = 'save-drive-btn ' + (hasAnySync() ? st : 'off');
-    if (!hasAnySync()) btn.innerHTML = '💾 <span>Lưu tiến độ</span>';
-    else if (st === 'syncing') btn.innerHTML = '☁️ <span>Đang lưu...</span>';
-    else if (st === 'expired') btn.innerHTML = '☁️ <span>Kết nối lại Drive</span>';
-    else if (st === 'error') btn.innerHTML = '☁️ <span>Lỗi lưu ⚠</span>';
-    else btn.innerHTML = '☁️ <span>Đã lưu Drive ✓</span>';
+    if (!hasAnySync()) btn.innerHTML = '💾<span>Lưu tiến độ</span>';
+    else if (st === 'syncing') btn.innerHTML = '⏳<span>Đang lưu...</span>';
+    else if (st === 'expired') btn.innerHTML = '☁️<span>Kết nối lại Drive</span>';
+    else if (st === 'error') btn.innerHTML = '⚠️<span>Lỗi lưu</span>';
+    else btn.innerHTML = '☁️<span>Đã lưu Drive ✓</span>';
     btn.title = syncLabel();
   }
   const t = $('#syncText'); if (t) t.textContent = syncLabel();
@@ -1531,24 +1531,28 @@ function renderStudy() {
     <div class="flip" id="flip">
       <div class="flip-inner">
         <div class="face front">
-          ${type ? `
-            <div class="face-label">Từ tiếng Anh nào có nghĩa là</div>
-            <div class="word mean">${esc(c.back)}</div>
-            <div class="hint-letters">${esc(hint)}</div>
-          ` : `
-            <div class="word">${esc(c.front)}</div>
-            ${c.phonetic ? `<div class="phon">${esc(c.phonetic)}</div>` : ''}
-            ${speakBtn(c.front, 'big')}
-            <div class="tap">Nhấn vào thẻ hoặc phím Space để lật</div>
-          `}
+          <div class="face-body">
+            ${type ? `
+              <div class="face-label">Từ tiếng Anh nào có nghĩa là</div>
+              <div class="word mean">${esc(c.back)}</div>
+              <div class="hint-letters">${esc(hint)}</div>
+            ` : `
+              <div class="word">${esc(c.front)}</div>
+              ${c.phonetic ? `<div class="phon">${esc(c.phonetic)}</div>` : ''}
+              ${speakBtn(c.front, 'big')}
+            `}
+          </div>
+          ${type ? '' : '<div class="tap">Nhấn vào thẻ để lật</div>'}
         </div>
         <div class="face back">
-          <div id="typedRes"></div>
-          <div class="word dark">${esc(c.front)} ${speakBtn(c.front)}</div>
-          ${c.phonetic ? `<div class="phon dark">${esc(c.phonetic)}</div>` : ''}
-          <div class="divider"></div>
-          <div class="meaning">${esc(c.back)}</div>
-          ${c.example ? `<div class="example">“${esc(c.example)}” ${speakBtn(c.example, 'sm')}</div>` : ''}
+          <div class="face-body">
+            <div id="typedRes"></div>
+            <div class="word dark">${esc(c.front)} ${speakBtn(c.front)}</div>
+            ${c.phonetic ? `<div class="phon dark">${esc(c.phonetic)}</div>` : ''}
+            <div class="divider"></div>
+            <div class="meaning">${esc(c.back)}</div>
+            ${c.example ? `<div class="example">“${esc(c.example)}” ${speakBtn(c.example, 'sm')}</div>` : ''}
+          </div>
         </div>
       </div>
     </div>
@@ -2152,6 +2156,8 @@ function enterAuthenticatedApp(user, sessionToken, remember, extra = {}) {
   if (badge) badge.textContent = cleanUser.displayName;
   const adminNav = $('#adminNav');
   if (adminNav) adminNav.style.display = cleanUser.role === 'admin' ? '' : 'none';
+  const adminBottomNav = $('#adminBottomNav');
+  if (adminBottomNav) adminBottomNav.style.display = cleanUser.role === 'admin' ? '' : 'none';
 
   applyTheme();
   const st = GD.fileId ? (hasValidGDToken() ? 'ok' : 'expired') : (SY.url ? 'ok' : 'off');
